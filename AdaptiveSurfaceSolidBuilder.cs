@@ -17,17 +17,18 @@ namespace SolidsFromPolylines
             IReadOnlyList<Polyline> holes,
             TinSurface surface,
             double height,
-            double samplingTolerance)
+            double shapeTolerance,
+            double elevationTolerance)
         {
             Point3d origin = outer.GetPointAtParameter(0);
             var xyOffset = new Vector3d(origin.X, origin.Y, 0);
             List<SurfaceSample> outerRing = SampleRing(
-                outer, surface, samplingTolerance, xyOffset);
+                outer, surface, shapeTolerance, elevationTolerance, xyOffset);
             var holeRings = new List<List<SurfaceSample>>();
             foreach (Polyline hole in holes)
             {
                 List<SurfaceSample> ring = SampleRing(
-                    hole, surface, samplingTolerance, xyOffset);
+                    hole, surface, shapeTolerance, elevationTolerance, xyOffset);
                 if (SignedArea(ring) > 0)
                 {
                     ring.Reverse();
@@ -115,7 +116,8 @@ namespace SolidsFromPolylines
         private static List<SurfaceSample> SampleRing(
             Polyline polyline,
             TinSurface surface,
-            double tolerance,
+            double shapeTolerance,
+            double elevationTolerance,
             Vector3d coordinateOffset)
         {
             int segmentCount = polyline.Closed
@@ -151,7 +153,8 @@ namespace SolidsFromPolylines
                     end,
                     startSample,
                     endSample,
-                    tolerance,
+                    shapeTolerance,
+                    elevationTolerance,
                     MaximumSubdivisionDepth,
                     ref remainingExtraSamples,
                     result);
@@ -185,7 +188,8 @@ namespace SolidsFromPolylines
             Point3d endPoint,
             SurfaceSample startSample,
             SurfaceSample endSample,
-            double tolerance,
+            double shapeTolerance,
+            double elevationTolerance,
             int depth,
             ref int remainingExtraSamples,
             List<SurfaceSample> result)
@@ -204,13 +208,14 @@ namespace SolidsFromPolylines
             double shapeError = middlePoint.DistanceTo(
                 new Point3d(chordMiddle.X, chordMiddle.Y, middlePoint.Z));
 
-            if (surfaceError > tolerance || shapeError > tolerance)
+            if (surfaceError > elevationTolerance || shapeError > shapeTolerance)
             {
                 if (depth == 0 || remainingExtraSamples == 0)
                 {
                     throw new InvalidOperationException(
-                        $"Boundary refinement could not reach {tolerance:G4} drawing units. " +
-                        "Split the boundary or use Fast planar if a flat base is acceptable.");
+                        "Boundary refinement reached its mesh limit " +
+                        $"(XY {shapeTolerance:G4}, elevation {elevationTolerance:G4}, drawing units). " +
+                        "Try a larger elevation tolerance or split the boundary.");
                 }
 
                 remainingExtraSamples--;
@@ -219,13 +224,15 @@ namespace SolidsFromPolylines
                     startParameter, middleParameter,
                     startPoint, middlePoint,
                     startSample, middleSample,
-                    tolerance, depth - 1, ref remainingExtraSamples, result);
+                    shapeTolerance, elevationTolerance, depth - 1,
+                    ref remainingExtraSamples, result);
                 AppendSegment(
                     polyline, surface, coordinateOffset,
                     middleParameter, endParameter,
                     middlePoint, endPoint,
                     middleSample, endSample,
-                    tolerance, depth - 1, ref remainingExtraSamples, result);
+                    shapeTolerance, elevationTolerance, depth - 1,
+                    ref remainingExtraSamples, result);
                 return;
             }
 

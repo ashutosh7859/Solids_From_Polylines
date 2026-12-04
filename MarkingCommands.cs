@@ -1210,8 +1210,10 @@ namespace SolidsFromPolylines
             // after a modal form closes can destabilize the AutoCAD command loop.
             SurfaceChoice chosenSurface;
             double? customElevation;
-            bool fastPlanarSurface;
-            using (var surfaceDialog = new SurfaceSelectionDialog(GetSurfaces(document.Database)))
+            double elevationTolerance;
+            double defaultElevationTolerance = 5.0 / GetMillimetersPerDrawingUnit(document.Database);
+            using (var surfaceDialog = new SurfaceSelectionDialog(
+                GetSurfaces(document.Database), defaultElevationTolerance))
             {
                 if (Autodesk.AutoCAD.ApplicationServices.Application
                         .ShowModalDialog(surfaceDialog) != Forms.DialogResult.OK)
@@ -1219,17 +1221,16 @@ namespace SolidsFromPolylines
                     return;
                 }
 
+                elevationTolerance = surfaceDialog.ElevationTolerance;
                 if (surfaceDialog.UseCustomElevation)
                 {
                     chosenSurface = null;
                     customElevation = surfaceDialog.CustomElevation;
-                    fastPlanarSurface = false;
                 }
                 else
                 {
                     chosenSurface = surfaceDialog.SelectedSurface;
                     customElevation = null;
-                    fastPlanarSurface = surfaceDialog.UseFastPlanarSurface;
                     if (chosenSurface == null)
                     {
                         editor.WriteMessage("\nNo surface was selected.");
@@ -1241,7 +1242,8 @@ namespace SolidsFromPolylines
             ObjectId? surfaceId = chosenSurface?.ObjectId;
             string elevationSource = customElevation.HasValue
                 ? $"Custom elevation: {customElevation.Value}."
-                : $"Surface: {chosenSurface!.Name}.";
+                : $"Surface: {chosenSurface!.Name}; elevation tolerance: " +
+                    $"{elevationTolerance:G4} drawing units.";
 
             try
             {
@@ -1253,7 +1255,7 @@ namespace SolidsFromPolylines
                     heightResult.Value,
                     nestedMode,
                     innerHeight,
-                    fastPlanarSurface);
+                    elevationTolerance);
                 foreach (BoundaryFailure failure in creationResult.Failures)
                 {
                     MarkPolylineAsFailed(
@@ -1807,7 +1809,7 @@ namespace SolidsFromPolylines
             return Math.Abs(alignment - 1.0) <= GeometryTolerance;
         }
 
-        private static double GetSolidTolerance(
+        private static double GetSolidOutlineTolerance(
             Database database,
             List<Polyline> boundaries)
         {
@@ -3609,7 +3611,7 @@ namespace SolidsFromPolylines
             double height,
             string nestedMode,
             double innerHeight,
-            bool fastPlanarSurface)
+            double elevationTolerance)
         {
             using (Transaction transaction =
                    database.TransactionManager.StartTransaction())
@@ -3665,7 +3667,7 @@ namespace SolidsFromPolylines
 
                 Vector3d coordinateOffset =
                     GetBoundaryCoordinateOffset(boundaries);
-                double solidTolerance = GetSolidTolerance(database, boundaries);
+                double outlineTolerance = GetSolidOutlineTolerance(database, boundaries);
                 var boundaryRegions = new List<BoundaryRegion>();
                 var failures = new List<BoundaryFailure>();
                 try
@@ -3767,8 +3769,8 @@ namespace SolidsFromPolylines
                                 customElevation,
                                 height,
                                 coordinateOffset,
-                                solidTolerance,
-                                fastPlanarSurface);
+                                outlineTolerance,
+                                elevationTolerance);
 
                             foreach (Solid3d solid in solids)
                             {
@@ -3805,8 +3807,8 @@ namespace SolidsFromPolylines
                                             customElevation,
                                             innerHeight,
                                             coordinateOffset,
-                                            solidTolerance,
-                                            fastPlanarSurface);
+                                            outlineTolerance,
+                                            elevationTolerance);
                                         foreach (Solid3d innerSolid in innerSolids)
                                         {
                                             using (innerSolid)
@@ -4089,8 +4091,8 @@ namespace SolidsFromPolylines
             double? customElevation,
             double height,
             Vector3d coordinateOffset,
-            double solidTolerance,
-            bool fastPlanarSurface)
+            double outlineTolerance,
+            double elevationTolerance)
         {
             using (var region = (Region)boundaryRegion.Region.Clone())
             {
@@ -4119,15 +4121,12 @@ namespace SolidsFromPolylines
                         "The marking region is empty after applying its holes.");
                 }
 
-                if (customElevation.HasValue || fastPlanarSurface)
+                if (customElevation.HasValue)
                 {
-                    double baseElevation = customElevation ??
-                        FindRepresentativeSurfaceElevation(
-                            surface, region, coordinateOffset);
                     return new List<Solid3d> { CreatePlanarSolid(
                         region,
                         boundaryRegion.Elevation,
-                        baseElevation,
+                        customElevation.Value,
                         height,
                         coordinateOffset) };
                 }
@@ -4145,7 +4144,8 @@ namespace SolidsFromPolylines
                         holes.ConvertAll(hole => hole.Boundary),
                         surface,
                         height,
-                        solidTolerance)
+                        outlineTolerance,
+                        elevationTolerance)
                 };
             }
         }
@@ -4181,28 +4181,6 @@ namespace SolidsFromPolylines
                 throw new InvalidOperationException(
                     $"Could not extrude the marking region: {exception.Message}",
                     exception);
-            }
-        }
-
-        private static double FindRepresentativeSurfaceElevation(
-            TinSurface surface,
-            Region region,
-            Vector3d coordinateOffset)
-        {
-            Extents3d extents = region.GeometricExtents;
-            double x = (extents.MinPoint.X + extents.MaxPoint.X) / 2.0 +
-                coordinateOffset.X;
-            double y = (extents.MinPoint.Y + extents.MaxPoint.Y) / 2.0 +
-                coordinateOffset.Y;
-            try
-            {
-                return surface.FindElevationAtXY(x, y);
-            }
-            catch (System.Exception exception)
-            {
-                throw new InvalidOperationException(
-                    $"The TIN has no elevation at the representative point " +
-                    $"({x}, {y}): {exception.Message}", exception);
             }
         }
 
@@ -4809,11 +4787,13 @@ namespace SolidsFromPolylines
     internal sealed class SurfaceSelectionDialog : Forms.Form
     {
         private readonly Forms.RadioButton customElevationMode;
-        private readonly Forms.RadioButton fastPlanarMode;
+        private readonly Forms.NumericUpDown toleranceInput;
         private readonly Forms.ListBox surfaceList;
         private readonly Forms.NumericUpDown elevationInput;
 
-        public SurfaceSelectionDialog(List<SurfaceChoice> surfaces)
+        public SurfaceSelectionDialog(
+            List<SurfaceChoice> surfaces,
+            double defaultElevationTolerance)
         {
             Text = "Marking Solid Elevation";
             FormBorderStyle = Forms.FormBorderStyle.FixedDialog;
@@ -4862,11 +4842,21 @@ namespace SolidsFromPolylines
                 Enabled = hasSurfaces,
                 Checked = hasSurfaces
             };
-            fastPlanarMode = new Forms.RadioButton
+            var toleranceLabel = new Forms.Label
             {
                 AutoSize = true,
-                Text = "Fast planar (one TIN elevation per marking)",
-                Enabled = hasSurfaces
+                Anchor = Forms.AnchorStyles.Left,
+                Margin = new Forms.Padding(20, 3, 3, 3),
+                Text = "Elevation tolerance (drawing units):"
+            };
+            toleranceInput = new Forms.NumericUpDown
+            {
+                DecimalPlaces = 8,
+                Minimum = 0.00000001M,
+                Maximum = decimal.MaxValue,
+                Value = (decimal)defaultElevationTolerance,
+                Increment = (decimal)defaultElevationTolerance / 5M,
+                Width = 150
             };
             customElevationMode = new Forms.RadioButton
             {
@@ -4891,8 +4881,8 @@ namespace SolidsFromPolylines
             };
             modes.Controls.Add(sampledMode, 0, 0);
             modes.SetColumnSpan(sampledMode, 2);
-            modes.Controls.Add(fastPlanarMode, 0, 1);
-            modes.SetColumnSpan(fastPlanarMode, 2);
+            modes.Controls.Add(toleranceLabel, 0, 1);
+            modes.Controls.Add(toleranceInput, 1, 1);
             modes.Controls.Add(customElevationMode, 0, 2);
             modes.Controls.Add(elevationInput, 1, 2);
 
@@ -4929,6 +4919,7 @@ namespace SolidsFromPolylines
             void UpdateElevationControls()
             {
                 surfaceList.Enabled = hasSurfaces && !UseCustomElevation;
+                toleranceInput.Enabled = hasSurfaces && !UseCustomElevation;
                 elevationInput.Enabled = UseCustomElevation;
                 okButton.Enabled = UseCustomElevation || SelectedSurface != null;
             }
@@ -4940,7 +4931,7 @@ namespace SolidsFromPolylines
 
         public SurfaceChoice SelectedSurface => surfaceList.SelectedItem as SurfaceChoice;
         public bool UseCustomElevation => customElevationMode.Checked;
-        public bool UseFastPlanarSurface => fastPlanarMode.Checked;
+        public double ElevationTolerance => (double)toleranceInput.Value;
         public double CustomElevation => (double)elevationInput.Value;
     }
 

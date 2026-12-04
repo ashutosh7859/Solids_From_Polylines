@@ -132,11 +132,12 @@ With a TIN surface, the default **Sampled TIN** mode adaptively samples elevatio
 along the marking boundary and builds a closed sampled surface mesh that is
 converted to a solid. It does not enumerate or Boolean-unite TIN facets. The
 TIN must cover the points sampled along the boundaries. The mesh interpolates
-across the interior; it does not reproduce interior TIN breaklines. Boundary
-sampling uses a 1 mm-scale tolerance and allows up to 4,096 extra samples per
-loop, in addition to the original vertices. Choose
-**Fast planar** when performance is more important than following
-surface variation; it uses one representative TIN elevation for each boundary.
+across the interior; it does not reproduce interior TIN breaklines. Set
+**Elevation tolerance** in drawing units (default: 5 mm in the drawing's units).
+Try a larger value if elevation refinement is too expensive, or a smaller value
+for a closer fit to the sampled elevations. The separate XY outline tolerance
+stays at a 1 mm scale. Each loop can use up to 4,096 extra samples in addition
+to its original vertices.
 Thickness remains vertical: a positive value extends upward from the TIN and a
 negative value extends downward.
 

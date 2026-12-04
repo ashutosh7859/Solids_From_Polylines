@@ -83,16 +83,16 @@ For the current end-user workflow, see
   unsupported curves are retained and reported.
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
-  (default 0). With a TIN, the default balanced mode adaptively samples
+  (default 0). With a TIN, **Sampled TIN** adaptively samples
   elevations along the marking boundary and builds a closed surface mesh that
   is converted to a solid, so it does not enumerate or Boolean-unite TIN
-  facets. The optional fast planar surface mode uses one representative TIN
-  elevation per boundary. The signed
+  facets. The signed
   thickness remains vertical: positive extends upward from the TIN and negative
   downward. The TIN must cover the sampled boundary points. The mesh interpolates
   across the interior rather than following interior TIN breaklines. Boundary
-  sampling uses a 1 mm-scale tolerance and allows up to 4,096 extra samples per
-  loop, in addition to the original vertices. Custom elevation retains the planar
+  sampling uses an adjustable elevation tolerance (default: 5 mm in drawing
+  units) and a separate 1 mm-scale XY tolerance. Each loop can add up to 4,096
+  samples beyond its original vertices. Custom elevation retains the planar
   extrusion workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
