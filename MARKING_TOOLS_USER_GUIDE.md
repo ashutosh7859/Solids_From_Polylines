@@ -137,6 +137,11 @@ important than following individual facets; it uses one representative TIN
 elevation for each boundary. Thickness remains vertical: a positive value
 extends upward from the TIN and a negative value extends downward.
 
+If Civil 3D rejects a facet Boolean, the command uses a planar fallback only
+when the local TIN elevation variation is negligible. Regions with material
+surface variation remain retained rather than producing a solid that could be
+misleading for clash detection.
+
 Custom elevation disables surface selection and keeps the planar extrusion
 workflow. A positive thickness extrudes above the entered elevation; a negative
 thickness extrudes below it.

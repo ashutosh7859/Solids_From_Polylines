@@ -89,7 +89,10 @@ For the current end-user workflow, see
   surface mode uses one representative TIN elevation per boundary. The signed
   thickness remains vertical: positive extends upward from the TIN and negative downward. The selected TIN must cover the
   entire marking region; incomplete coverage fails the group rather than
-  creating a partial solid. Custom elevation retains the planar extrusion
+  creating a partial solid. If Civil 3D rejects a facet Boolean, a planar
+  fallback is used only when local TIN elevation variation is negligible;
+  materially varying regions remain retained rather than creating an inaccurate
+  solid. Custom elevation retains the planar extrusion
   workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
