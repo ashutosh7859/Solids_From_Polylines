@@ -83,10 +83,11 @@ For the current end-user workflow, see
   unsupported curves are retained and reported.
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
-  (default 0). With a TIN, the command clips its visible triangles to each
-  marking region, so the solid follows the TIN facets instead of using one
-  centroid elevation. The signed thickness remains vertical: positive extends
-  upward from the TIN and negative downward. The selected TIN must cover the
+  (default 0). With a TIN, the default balanced mode clips nearby visible
+  triangles to each marking region, so the solid follows the TIN facets without
+  processing unrelated triangles for every boundary. The optional fast planar
+  surface mode uses one representative TIN elevation per boundary. The signed
+  thickness remains vertical: positive extends upward from the TIN and negative downward. The selected TIN must cover the
   entire marking region; incomplete coverage fails the group rather than
   creating a partial solid. Custom elevation retains the planar extrusion
   workflow. When nested boundaries are detected, choose whether to create the

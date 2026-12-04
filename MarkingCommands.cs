@@ -1214,6 +1214,7 @@ namespace SolidsFromPolylines
             // after a modal form closes can destabilize the AutoCAD command loop.
             SurfaceChoice chosenSurface;
             double? customElevation;
+            bool fastPlanarSurface;
             using (var surfaceDialog = new SurfaceSelectionDialog(surfaces))
             {
                 if (Autodesk.AutoCAD.ApplicationServices.Application
@@ -1226,11 +1227,13 @@ namespace SolidsFromPolylines
                 {
                     chosenSurface = null;
                     customElevation = surfaceDialog.CustomElevation;
+                    fastPlanarSurface = false;
                 }
                 else
                 {
                     chosenSurface = surfaceDialog.SelectedSurface;
                     customElevation = null;
+                    fastPlanarSurface = surfaceDialog.UseFastPlanarSurface;
                     if (chosenSurface == null)
                     {
                         editor.WriteMessage("\nNo surface was selected.");
@@ -1253,7 +1256,8 @@ namespace SolidsFromPolylines
                     customElevation,
                     heightResult.Value,
                     nestedMode,
-                    innerHeight);
+                    innerHeight,
+                    fastPlanarSurface);
                 foreach (BoundaryFailure failure in creationResult.Failures)
                 {
                     MarkPolylineAsFailed(
@@ -1799,6 +1803,33 @@ namespace SolidsFromPolylines
             }
 
             return surfaces;
+        }
+
+        private static bool IsHorizontalNormal(Vector3d normal)
+        {
+            double alignment = Math.Abs(normal.DotProduct(Vector3d.ZAxis));
+            return Math.Abs(alignment - 1.0) <= GeometryTolerance;
+        }
+
+        private static double GetSolidTolerance(List<Polyline> boundaries)
+        {
+            double scale = 1.0;
+            foreach (Polyline boundary in boundaries)
+            {
+                try
+                {
+                    Extents3d extents = boundary.GeometricExtents;
+                    scale = Math.Max(scale, Math.Max(
+                        extents.MaxPoint.X - extents.MinPoint.X,
+                        extents.MaxPoint.Y - extents.MinPoint.Y));
+                }
+                catch
+                {
+                    // The boundary-specific validation reports the geometry error.
+                }
+            }
+
+            return Math.Max(GeometryTolerance * 100.0, scale * 1e-9);
         }
 
         private static bool TryGetBatchPolylineWidth(
@@ -3435,8 +3466,14 @@ namespace SolidsFromPolylines
                         continue;
                     }
 
-                    if (polyline.Closed &&
-                        polyline.Normal.IsEqualTo(Vector3d.ZAxis))
+                    if (polyline.OwnerId != database.CurrentSpaceId)
+                    {
+                        failures.Add(new BoundaryFailure(
+                            id, "The boundary must belong to the current space."));
+                        continue;
+                    }
+
+                    if (polyline.Closed && IsHorizontalNormal(polyline.Normal))
                     {
                         processableIds.Add(id);
                         try
@@ -3452,8 +3489,7 @@ namespace SolidsFromPolylines
                         continue;
                     }
 
-                    if (!polyline.Closed &&
-                        polyline.Normal.IsEqualTo(Vector3d.ZAxis))
+                    if (!polyline.Closed && IsHorizontalNormal(polyline.Normal))
                     {
                         try
                         {
@@ -3523,7 +3559,8 @@ namespace SolidsFromPolylines
             double? customElevation,
             double height,
             string nestedMode,
-            double innerHeight)
+            double innerHeight,
+            bool fastPlanarSurface)
         {
             using (Transaction transaction =
                    database.TransactionManager.StartTransaction())
@@ -3539,11 +3576,13 @@ namespace SolidsFromPolylines
                             "The selection contains a non-polyline object.");
                     }
 
-                    if (!boundary.Closed ||
-                        !boundary.Normal.IsEqualTo(Vector3d.ZAxis))
+                    if (boundary.OwnerId != database.CurrentSpaceId ||
+                        !boundary.Closed ||
+                        !IsHorizontalNormal(boundary.Normal))
                     {
                         throw new InvalidOperationException(
-                            "Every selected boundary must be closed and horizontal.");
+                            "Every selected boundary must be closed, horizontal, " +
+                            "and belong to the current space.");
                     }
 
                     boundaries.Add(boundary);
@@ -3577,9 +3616,11 @@ namespace SolidsFromPolylines
 
                 Vector3d coordinateOffset =
                     GetBoundaryCoordinateOffset(boundaries);
-                List<SurfaceTriangle> surfaceTriangles = surface == null
+                double solidTolerance = GetSolidTolerance(boundaries);
+                SurfaceTriangleIndex surfaceTriangles = surface == null ||
+                    fastPlanarSurface
                     ? null
-                    : GetSurfaceTriangles(surface, coordinateOffset);
+                    : GetSurfaceTriangles(surface, coordinateOffset, solidTolerance);
                 var boundaryRegions = new List<BoundaryRegion>();
                 var failures = new List<BoundaryFailure>();
                 try
@@ -3681,7 +3722,9 @@ namespace SolidsFromPolylines
                                 surfaceTriangles,
                                 customElevation,
                                 height,
-                                coordinateOffset);
+                                coordinateOffset,
+                                solidTolerance,
+                                fastPlanarSurface);
 
                             using (solid)
                             {
@@ -3713,7 +3756,9 @@ namespace SolidsFromPolylines
                                                 surfaceTriangles,
                                                 customElevation,
                                                 innerHeight,
-                                                coordinateOffset);
+                                                coordinateOffset,
+                                                solidTolerance,
+                                                fastPlanarSurface);
                                             using (innerSolid)
                                             {
                                                 innerSolid.SetDatabaseDefaults(database);
@@ -3792,7 +3837,7 @@ namespace SolidsFromPolylines
                 {
                     if (transaction.GetObject(id, OpenMode.ForRead) is Polyline boundary &&
                         boundary.Closed &&
-                        boundary.Normal.IsEqualTo(Vector3d.ZAxis))
+                        IsHorizontalNormal(boundary.Normal))
                     {
                         boundaries.Add(boundary);
                     }
@@ -3990,10 +4035,12 @@ namespace SolidsFromPolylines
             BoundaryRegion boundaryRegion,
             List<BoundaryRegion> holes,
             TinSurface surface,
-            List<SurfaceTriangle> surfaceTriangles,
+            SurfaceTriangleIndex surfaceTriangles,
             double? customElevation,
             double height,
-            Vector3d coordinateOffset)
+            Vector3d coordinateOffset,
+            double solidTolerance,
+            bool fastPlanarSurface)
         {
             using (var region = (Region)boundaryRegion.Region.Clone())
             {
@@ -4022,14 +4069,21 @@ namespace SolidsFromPolylines
                         "The marking region is empty after applying its holes.");
                 }
 
-                if (customElevation.HasValue)
+                if (customElevation.HasValue || fastPlanarSurface)
                 {
+                    double baseElevation = customElevation ??
+                        FindRepresentativeSurfaceElevation(
+                            surface, region, coordinateOffset);
+                    if (!IsFinite(baseElevation))
+                    {
+                        throw new InvalidOperationException(
+                            "The target elevation is invalid.");
+                    }
+
                     region.TransformBy(Matrix3d.Displacement(new Vector3d(
                         0,
                         0,
-                        customElevation.Value -
-                        boundaryRegion.Elevation -
-                        coordinateOffset.Z)));
+                        baseElevation - boundaryRegion.Elevation)));
                     region.TransformBy(Matrix3d.Displacement(coordinateOffset));
 
                     var solid = new Solid3d();
@@ -4058,13 +4112,15 @@ namespace SolidsFromPolylines
                     surfaceTriangles,
                     boundaryRegion.Elevation,
                     height,
-                    coordinateOffset);
+                    coordinateOffset,
+                    solidTolerance);
             }
         }
 
-        private static List<SurfaceTriangle> GetSurfaceTriangles(
+        private static SurfaceTriangleIndex GetSurfaceTriangles(
             TinSurface surface,
-            Vector3d coordinateOffset)
+            Vector3d coordinateOffset,
+            double solidTolerance)
         {
             var result = new List<SurfaceTriangle>();
             using (TinSurfaceTriangleCollection triangles =
@@ -4107,15 +4163,44 @@ namespace SolidsFromPolylines
                 }
             }
 
-            return result;
+            return new SurfaceTriangleIndex(result, solidTolerance);
+        }
+
+        private static double FindRepresentativeSurfaceElevation(
+            TinSurface surface,
+            Region region,
+            Vector3d coordinateOffset)
+        {
+            if (surface == null)
+            {
+                throw new InvalidOperationException(
+                    "A TIN surface is required for fast planar mode.");
+            }
+
+            Extents3d extents = region.GeometricExtents;
+            double x = (extents.MinPoint.X + extents.MaxPoint.X) / 2.0 +
+                coordinateOffset.X;
+            double y = (extents.MinPoint.Y + extents.MaxPoint.Y) / 2.0 +
+                coordinateOffset.Y;
+            try
+            {
+                return surface.FindElevationAtXY(x, y);
+            }
+            catch (System.Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"The TIN has no elevation at the representative point " +
+                    $"({x}, {y}): {exception.Message}", exception);
+            }
         }
 
         private static Solid3d CreateSurfaceConformingExtrusion(
             Region markingRegion,
-            List<SurfaceTriangle> surfaceTriangles,
+            SurfaceTriangleIndex surfaceTriangles,
             double regionElevation,
             double height,
-            Vector3d coordinateOffset)
+            Vector3d coordinateOffset,
+            double solidTolerance)
         {
             double markingArea = GetRegionArea(markingRegion, regionElevation);
             Extents3d markingExtents = markingRegion.GeometricExtents;
@@ -4128,9 +4213,9 @@ namespace SolidsFromPolylines
             {
                 try
                 {
-                    foreach (SurfaceTriangle triangle in surfaceTriangles)
+                    foreach (SurfaceTriangle triangle in surfaceTriangles.Query(markingExtents))
                     {
-                        if (!triangle.Intersects(markingExtents))
+                        if (!triangle.Intersects(markingExtents, solidTolerance))
                         {
                             continue;
                         }
@@ -4170,7 +4255,7 @@ namespace SolidsFromPolylines
                     }
 
                     double coverageTolerance = Math.Max(
-                        GeometryTolerance, markingArea * 1e-8);
+                        solidTolerance, markingArea * 1e-8);
                     double uncoveredArea = markingArea - coveredArea;
                     if (uncoveredArea > coverageTolerance)
                     {
@@ -4913,12 +4998,101 @@ namespace SolidsFromPolylines
             private double MaxX { get; }
             private double MaxY { get; }
 
-            public bool Intersects(Extents3d extents)
+            public double MinXValue => MinX;
+            public double MinYValue => MinY;
+            public double MaxXValue => MaxX;
+            public double MaxYValue => MaxY;
+
+            public bool Intersects(Extents3d extents, double tolerance)
             {
-                return MinX <= extents.MaxPoint.X + GeometryTolerance &&
-                       MaxX + GeometryTolerance >= extents.MinPoint.X &&
-                       MinY <= extents.MaxPoint.Y + GeometryTolerance &&
-                       MaxY + GeometryTolerance >= extents.MinPoint.Y;
+                return MinX <= extents.MaxPoint.X + tolerance &&
+                       MaxX + tolerance >= extents.MinPoint.X &&
+                       MinY <= extents.MaxPoint.Y + tolerance &&
+                       MaxY + tolerance >= extents.MinPoint.Y;
+            }
+        }
+
+        private sealed class SurfaceTriangleIndex
+        {
+            private readonly double cellSize;
+            private readonly Dictionary<long, List<SurfaceTriangle>> xBuckets =
+                new Dictionary<long, List<SurfaceTriangle>>();
+            private readonly double tolerance;
+
+            public SurfaceTriangleIndex(
+                List<SurfaceTriangle> triangles,
+                double tolerance)
+            {
+                this.tolerance = tolerance;
+                double minX = double.MaxValue;
+                double maxX = double.MinValue;
+                double minY = double.MaxValue;
+                double maxY = double.MinValue;
+                foreach (SurfaceTriangle triangle in triangles)
+                {
+                    minX = Math.Min(minX, triangle.MinXValue);
+                    maxX = Math.Max(maxX, triangle.MaxXValue);
+                    minY = Math.Min(minY, triangle.MinYValue);
+                    maxY = Math.Max(maxY, triangle.MaxYValue);
+                }
+
+                double span = Math.Max(maxX - minX, maxY - minY);
+                cellSize = Math.Max(tolerance * 100.0, span / 128.0);
+                if (!IsFinite(cellSize) || cellSize <= 0)
+                {
+                    cellSize = 1.0;
+                }
+
+                foreach (SurfaceTriangle triangle in triangles)
+                {
+                    long firstBucket = GetBucket(triangle.MinXValue);
+                    long lastBucket = GetBucket(triangle.MaxXValue);
+                    for (long bucket = firstBucket; bucket <= lastBucket; bucket++)
+                    {
+                        if (!xBuckets.TryGetValue(
+                                bucket, out List<SurfaceTriangle> values))
+                        {
+                            values = new List<SurfaceTriangle>();
+                            xBuckets.Add(bucket, values);
+                        }
+
+                        values.Add(triangle);
+                    }
+                }
+            }
+
+            public IEnumerable<SurfaceTriangle> Query(Extents3d extents)
+            {
+                var seen = new HashSet<SurfaceTriangle>();
+                long firstBucket = GetBucket(extents.MinPoint.X - tolerance);
+                long lastBucket = GetBucket(extents.MaxPoint.X + tolerance);
+                for (long bucket = firstBucket; bucket <= lastBucket; bucket++)
+                {
+                    if (!xBuckets.TryGetValue(
+                            bucket, out List<SurfaceTriangle> values))
+                    {
+                        continue;
+                    }
+
+                    foreach (SurfaceTriangle triangle in values)
+                    {
+                        if (!seen.Add(triangle) ||
+                            triangle.MaxXValue + tolerance < extents.MinPoint.X ||
+                            triangle.MinXValue - tolerance > extents.MaxPoint.X ||
+                            triangle.MaxYValue + tolerance < extents.MinPoint.Y ||
+                            triangle.MinYValue - tolerance > extents.MaxPoint.Y)
+                        {
+                            continue;
+                        }
+
+                        yield return triangle;
+                    }
+                }
+            }
+
+            private long GetBucket(double x)
+            {
+                return (long)Math.Floor(x / cellSize);
             }
         }
     }
@@ -4939,6 +5113,7 @@ namespace SolidsFromPolylines
     internal sealed class SurfaceSelectionDialog : Forms.Form
     {
         private readonly Forms.CheckBox customElevationCheckBox;
+        private readonly Forms.CheckBox fastPlanarCheckBox;
         private readonly Forms.NumericUpDown elevationInput;
 
         public SurfaceSelectionDialog(List<SurfaceChoice> surfaces)
@@ -4950,7 +5125,7 @@ namespace SolidsFromPolylines
             MaximizeBox = false;
             MinimizeBox = false;
             AutoScaleMode = Forms.AutoScaleMode.Font;
-            ClientSize = new Drawing.Size(460, 320);
+            ClientSize = new Drawing.Size(460, 355);
 
             var instructionLabel = new Forms.Label
             {
@@ -4973,10 +5148,16 @@ namespace SolidsFromPolylines
                 Location = new Drawing.Point(14, 207),
                 Text = "Use custom elevation"
             };
+            fastPlanarCheckBox = new Forms.CheckBox
+            {
+                AutoSize = true,
+                Location = new Drawing.Point(14, 262),
+                Text = "Fast planar surface mode"
+            };
             var elevationLabel = new Forms.Label
             {
                 AutoSize = true,
-                Location = new Drawing.Point(34, 239),
+                Location = new Drawing.Point(34, 292),
                 Text = "Elevation:"
             };
             elevationInput = new Forms.NumericUpDown
@@ -4985,21 +5166,21 @@ namespace SolidsFromPolylines
                 Increment = 0.1M,
                 Minimum = decimal.MinValue,
                 Maximum = decimal.MaxValue,
-                Location = new Drawing.Point(105, 235),
+                Location = new Drawing.Point(105, 288),
                 Size = new Drawing.Size(150, 23),
                 Enabled = false
             };
             var resultLabel = new Forms.Label
             {
                 AutoSize = true,
-                Location = new Drawing.Point(14, 274),
+                Location = new Drawing.Point(14, 327),
                 Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Left,
                 Text = $"{surfaces.Count} TIN surface(s)"
             };
             var okButton = new Forms.Button
             {
                 DialogResult = Forms.DialogResult.OK,
-                Location = new Drawing.Point(290, 278),
+                Location = new Drawing.Point(290, 331),
                 Size = new Drawing.Size(75, 28),
                 Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Right,
                 Text = "OK"
@@ -5007,7 +5188,7 @@ namespace SolidsFromPolylines
             var cancelButton = new Forms.Button
             {
                 DialogResult = Forms.DialogResult.Cancel,
-                Location = new Drawing.Point(371, 278),
+                Location = new Drawing.Point(371, 331),
                 Size = new Drawing.Size(75, 28),
                 Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Right,
                 Text = "Cancel"
@@ -5016,6 +5197,7 @@ namespace SolidsFromPolylines
             Controls.Add(instructionLabel);
             Controls.Add(surfaceList);
             Controls.Add(customElevationCheckBox);
+            Controls.Add(fastPlanarCheckBox);
             Controls.Add(elevationLabel);
             Controls.Add(elevationInput);
             Controls.Add(resultLabel);
@@ -5073,10 +5255,24 @@ namespace SolidsFromPolylines
                 okButton.Enabled = customElevationCheckBox.Checked ||
                     surfaceList.SelectedItem is SurfaceChoice;
             };
+
+            fastPlanarCheckBox.CheckedChanged += (_, _) =>
+            {
+                if (fastPlanarCheckBox.Checked)
+                {
+                    customElevationCheckBox.Checked = false;
+                    customElevationCheckBox.Enabled = false;
+                }
+                else
+                {
+                    customElevationCheckBox.Enabled = true;
+                }
+            };
         }
 
         public SurfaceChoice SelectedSurface { get; private set; }
         public bool UseCustomElevation => customElevationCheckBox.Checked;
+        public bool UseFastPlanarSurface => fastPlanarCheckBox.Checked;
         public double CustomElevation => (double)elevationInput.Value;
     }
 

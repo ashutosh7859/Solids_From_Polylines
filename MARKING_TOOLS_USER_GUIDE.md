@@ -128,12 +128,14 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 3. Enter a positive or negative thickness.
 4. Choose how to handle nested boundaries if any are found.
 
-With a TIN surface, the command clips its visible triangles to the marking
-region, so the solid top follows the surface facets rather than using one
-centroid elevation. The TIN must cover the entire marking region; incomplete
-coverage fails the group instead of creating a partial solid. Thickness remains
-vertical: a positive value extends upward from the TIN and a negative value
-extends downward.
+With a TIN surface, the default balanced mode clips only nearby visible
+triangles to the marking region, so the solid top follows the surface facets
+without processing unrelated portions of the TIN. The TIN must cover the
+entire marking region; incomplete coverage fails the group instead of creating
+a partial solid. Enable **Fast planar surface mode** when performance is more
+important than following individual facets; it uses one representative TIN
+elevation for each boundary. Thickness remains vertical: a positive value
+extends upward from the TIN and a negative value extends downward.
 
 Custom elevation disables surface selection and keeps the planar extrusion
 workflow. A positive thickness extrudes above the entered elevation; a negative
