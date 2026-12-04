@@ -90,8 +90,7 @@ For the current end-user workflow, see
   thickness remains vertical: positive extends upward from the TIN and negative
   downward. The TIN must cover the sampled boundary points. The mesh interpolates
   across the interior rather than following interior TIN breaklines. Boundary
-  sampling uses an adjustable elevation tolerance (default: 5 mm in drawing
-  units) and a separate 1 mm-scale XY tolerance. Each loop can add up to 4,096
+  sampling automatically targets 5 mm of elevation error (best effort at the refinement limit) and a separate 1 mm-scale XY tolerance. Each loop can add up to 4,096
   samples beyond its original vertices. Custom elevation retains the planar
   extrusion workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a

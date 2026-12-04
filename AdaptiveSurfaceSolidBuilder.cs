@@ -226,14 +226,15 @@ namespace SolidsFromPolylines
             double shapeError = middlePoint.DistanceTo(
                 new Point3d(chordMiddle.X, chordMiddle.Y, middlePoint.Z));
 
-            if (surfaceError > elevationTolerance || shapeError > shapeTolerance)
+            bool canRefine = depth > 0 && remainingExtraSamples > 0;
+            if (shapeError > shapeTolerance || (canRefine && surfaceError > elevationTolerance))
             {
-                if (depth == 0 || remainingExtraSamples == 0)
+                if (!canRefine)
                 {
                     throw new InvalidOperationException(
                         "Boundary refinement reached its mesh limit " +
                         $"(XY {shapeTolerance:G4}, elevation {elevationTolerance:G4}, drawing units). " +
-                        "Try a larger elevation tolerance or split the boundary.");
+                        "Split the boundary to preserve its XY outline.");
                 }
 
                 remainingExtraSamples--;

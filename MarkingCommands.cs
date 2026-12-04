@@ -1210,10 +1210,9 @@ namespace SolidsFromPolylines
             // after a modal form closes can destabilize the AutoCAD command loop.
             SurfaceChoice chosenSurface;
             double? customElevation;
-            double elevationTolerance;
-            double defaultElevationTolerance = 5.0 / GetMillimetersPerDrawingUnit(document.Database);
+            double elevationTolerance = 5.0 / GetMillimetersPerDrawingUnit(document.Database);
             using (var surfaceDialog = new SurfaceSelectionDialog(
-                GetSurfaces(document.Database), defaultElevationTolerance))
+                GetSurfaces(document.Database)))
             {
                 if (Autodesk.AutoCAD.ApplicationServices.Application
                         .ShowModalDialog(surfaceDialog) != Forms.DialogResult.OK)
@@ -1221,7 +1220,6 @@ namespace SolidsFromPolylines
                     return;
                 }
 
-                elevationTolerance = surfaceDialog.ElevationTolerance;
                 if (surfaceDialog.UseCustomElevation)
                 {
                     chosenSurface = null;
@@ -1242,7 +1240,7 @@ namespace SolidsFromPolylines
             ObjectId? surfaceId = chosenSurface?.ObjectId;
             string elevationSource = customElevation.HasValue
                 ? $"Custom elevation: {customElevation.Value}."
-                : $"Surface: {chosenSurface!.Name}; elevation tolerance: " +
+                : $"Surface: {chosenSurface!.Name}; automatic boundary sampling target: " +
                     $"{elevationTolerance:G4} drawing units.";
 
             try
@@ -4787,13 +4785,10 @@ namespace SolidsFromPolylines
     internal sealed class SurfaceSelectionDialog : Forms.Form
     {
         private readonly Forms.RadioButton customElevationMode;
-        private readonly Forms.NumericUpDown toleranceInput;
         private readonly Forms.ListBox surfaceList;
         private readonly Forms.NumericUpDown elevationInput;
 
-        public SurfaceSelectionDialog(
-            List<SurfaceChoice> surfaces,
-            double defaultElevationTolerance)
+        public SurfaceSelectionDialog(List<SurfaceChoice> surfaces)
         {
             Text = "Marking Solid Elevation";
             FormBorderStyle = Forms.FormBorderStyle.FixedDialog;
@@ -4842,22 +4837,6 @@ namespace SolidsFromPolylines
                 Enabled = hasSurfaces,
                 Checked = hasSurfaces
             };
-            var toleranceLabel = new Forms.Label
-            {
-                AutoSize = true,
-                Anchor = Forms.AnchorStyles.Left,
-                Margin = new Forms.Padding(20, 3, 3, 3),
-                Text = "Elevation tolerance (drawing units):"
-            };
-            toleranceInput = new Forms.NumericUpDown
-            {
-                DecimalPlaces = 8,
-                Minimum = 0.00000001M,
-                Maximum = decimal.MaxValue,
-                Value = (decimal)defaultElevationTolerance,
-                Increment = (decimal)defaultElevationTolerance / 5M,
-                Width = 150
-            };
             customElevationMode = new Forms.RadioButton
             {
                 AutoSize = true,
@@ -4881,10 +4860,8 @@ namespace SolidsFromPolylines
             };
             modes.Controls.Add(sampledMode, 0, 0);
             modes.SetColumnSpan(sampledMode, 2);
-            modes.Controls.Add(toleranceLabel, 0, 1);
-            modes.Controls.Add(toleranceInput, 1, 1);
-            modes.Controls.Add(customElevationMode, 0, 2);
-            modes.Controls.Add(elevationInput, 1, 2);
+            modes.Controls.Add(customElevationMode, 0, 1);
+            modes.Controls.Add(elevationInput, 1, 1);
 
             var okButton = new Forms.Button
             {
@@ -4919,7 +4896,6 @@ namespace SolidsFromPolylines
             void UpdateElevationControls()
             {
                 surfaceList.Enabled = hasSurfaces && !UseCustomElevation;
-                toleranceInput.Enabled = hasSurfaces && !UseCustomElevation;
                 elevationInput.Enabled = UseCustomElevation;
                 okButton.Enabled = UseCustomElevation || SelectedSurface != null;
             }
@@ -4931,7 +4907,6 @@ namespace SolidsFromPolylines
 
         public SurfaceChoice SelectedSurface => surfaceList.SelectedItem as SurfaceChoice;
         public bool UseCustomElevation => customElevationMode.Checked;
-        public double ElevationTolerance => (double)toleranceInput.Value;
         public double CustomElevation => (double)elevationInput.Value;
     }
 
