@@ -4185,7 +4185,7 @@ namespace SolidsFromPolylines
                             "The selected TIN triangles overlap within the marking region.");
                     }
 
-                    if (result == null)
+                    if (intersectingTriangles.Count == 0)
                     {
                         throw new InvalidOperationException(
                             "The selected TIN has no visible triangles under the marking region.");
