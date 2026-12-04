@@ -128,13 +128,14 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 3. Enter a positive or negative thickness.
 4. Choose how to handle nested boundaries if any are found.
 
-With a TIN surface, the default balanced mode adaptively samples elevations
+With a TIN surface, the default **Sampled TIN** mode adaptively samples elevations
 along the marking boundary and builds a closed sampled surface mesh that is
 converted to a solid. It does not enumerate or Boolean-unite TIN facets. The
-TIN must cover the entire marking region; incomplete coverage fails the group
-instead of creating a partial solid. Boundary sampling uses a 1 mm-scale
-adaptive elevation tolerance and caps each loop at 256 samples. Enable
-**Fast planar surface mode** when performance is more important than following
+TIN must cover the points sampled along the boundaries. The mesh interpolates
+across the interior; it does not reproduce interior TIN breaklines. Boundary
+sampling uses a 1 mm-scale tolerance and allows up to 4,096 extra samples per
+loop, in addition to the original vertices. Choose
+**Fast planar** when performance is more important than following
 surface variation; it uses one representative TIN elevation for each boundary.
 Thickness remains vertical: a positive value extends upward from the TIN and a
 negative value extends downward.

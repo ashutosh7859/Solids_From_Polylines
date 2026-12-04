@@ -8,73 +8,83 @@ namespace SolidsFromPolylines
 {
     internal static class AdaptiveSurfaceSolidBuilder
     {
-        private const int DefaultMaximumDepth = 10;
-        private const int DefaultMaximumVertices = 256;
+        private const int MaximumSubdivisionDepth = 16;
+        private const int ExtraSamplesPerRing = 4096;
+        private const double TopologyTolerance = 1e-9;
 
         public static Solid3d Create(
             Polyline outer,
             IReadOnlyList<Polyline> holes,
             TinSurface surface,
             double height,
-            double elevationTolerance,
-            Vector3d coordinateOffset,
-            int maximumVertices = DefaultMaximumVertices,
-            int maximumDepth = DefaultMaximumDepth)
+            double samplingTolerance)
         {
-            var outerRing = SampleRing(
-                outer, surface, elevationTolerance, coordinateOffset,
-                maximumVertices, maximumDepth);
+            Point3d origin = outer.GetPointAtParameter(0);
+            var xyOffset = new Vector3d(origin.X, origin.Y, 0);
+            List<SurfaceSample> outerRing = SampleRing(
+                outer, surface, samplingTolerance, xyOffset);
             var holeRings = new List<List<SurfaceSample>>();
             foreach (Polyline hole in holes)
             {
-                holeRings.Add(SampleRing(
-                    hole, surface, elevationTolerance, coordinateOffset,
-                    maximumVertices, maximumDepth));
+                List<SurfaceSample> ring = SampleRing(
+                    hole, surface, samplingTolerance, xyOffset);
+                if (SignedArea(ring) > 0)
+                {
+                    ring.Reverse();
+                }
+
+                holeRings.Add(ring);
             }
 
-            var polygon = MergeHoles(outerRing, holeRings, elevationTolerance);
-            List<Triangle> triangles = Triangulate(polygon, elevationTolerance);
-            if (triangles.Count == 0)
+            if (SignedArea(outerRing) < 0)
             {
-                throw new InvalidOperationException(
-                    "The sampled marking boundary produced no triangles.");
+                outerRing.Reverse();
             }
 
+            List<SurfaceSample> polygon = MergeHoles(outerRing, holeRings, TopologyTolerance);
+            List<Triangle> triangles = Triangulate(polygon, TopologyTolerance);
+
+            // Bridges repeat their endpoints in the clipping walk. Both copies
+            // must share mesh indices so the solid caps have no open seams.
+            var samples = new List<SurfaceSample>();
+            var meshIndices = new Dictionary<SurfaceSample, int>();
+            foreach (SurfaceSample sample in polygon)
+            {
+                if (meshIndices.TryAdd(sample, samples.Count))
+                {
+                    samples.Add(sample);
+                }
+            }
+
+            double elevationOrigin = outerRing[0].Elevation;
             var vertices = new Point3dCollection();
-            int topOffset = polygon.Count;
-            foreach (IndexedSample sample in polygon)
+            int topOffset = samples.Count;
+            foreach (SurfaceSample sample in samples)
             {
-                vertices.Add(new Point3d(
-                    sample.Sample.X - coordinateOffset.X,
-                    sample.Sample.Y - coordinateOffset.Y,
-                    sample.Sample.Elevation - coordinateOffset.Z));
+                vertices.Add(new Point3d(sample.X, sample.Y,
+                    sample.Elevation - elevationOrigin + Math.Min(0, height)));
             }
 
-            foreach (IndexedSample sample in polygon)
+            foreach (SurfaceSample sample in samples)
             {
-                vertices.Add(new Point3d(
-                    sample.Sample.X - coordinateOffset.X,
-                    sample.Sample.Y - coordinateOffset.Y,
-                    sample.Sample.Elevation + height - coordinateOffset.Z));
+                vertices.Add(new Point3d(sample.X, sample.Y,
+                    sample.Elevation - elevationOrigin + Math.Max(0, height)));
             }
 
             var faces = new Int32Collection();
             foreach (Triangle triangle in triangles)
             {
-                AddFace(faces, triangle.Second, triangle.First, triangle.Third);
-                AddFace(
-                    faces,
-                    topOffset + triangle.First,
-                    topOffset + triangle.Second,
-                    topOffset + triangle.Third);
+                int first = meshIndices[polygon[triangle.First]];
+                int second = meshIndices[polygon[triangle.Second]];
+                int third = meshIndices[polygon[triangle.Third]];
+                AddFace(faces, second, first, third);
+                AddFace(faces, topOffset + first, topOffset + second, topOffset + third);
             }
 
-            AddBoundaryFaces(
-                faces, polygon, outerRing, topOffset);
-            for (int holeIndex = 0; holeIndex < holeRings.Count; holeIndex++)
+            AddBoundaryFaces(faces, meshIndices, outerRing, topOffset);
+            foreach (List<SurfaceSample> ring in holeRings)
             {
-                AddBoundaryFaces(
-                    faces, polygon, holeRings[holeIndex], topOffset);
+                AddBoundaryFaces(faces, meshIndices, ring, topOffset);
             }
 
             using (var mesh = new SubDMesh())
@@ -88,8 +98,17 @@ namespace SolidsFromPolylines
                         "The sampled surface mesh could not be converted to a solid.");
                 }
 
-                solid.TransformBy(Matrix3d.Displacement(coordinateOffset));
-                return solid;
+                try
+                {
+                    solid.TransformBy(Matrix3d.Displacement(
+                        new Vector3d(origin.X, origin.Y, elevationOrigin)));
+                    return solid;
+                }
+                catch
+                {
+                    solid.Dispose();
+                    throw;
+                }
             }
         }
 
@@ -97,9 +116,7 @@ namespace SolidsFromPolylines
             Polyline polyline,
             TinSurface surface,
             double tolerance,
-            Vector3d coordinateOffset,
-            int maximumVertices,
-            int maximumDepth)
+            Vector3d coordinateOffset)
         {
             int segmentCount = polyline.Closed
                 ? polyline.NumberOfVertices
@@ -110,19 +127,20 @@ namespace SolidsFromPolylines
                     "A sampled marking boundary needs at least three segments.");
             }
 
-            var result = new List<SurfaceSample>();
-            Point3d firstPoint = polyline.GetPointAtParameter(0);
-            result.Add(CreateSample(
-                firstPoint, surface, coordinateOffset));
+            // Existing polyline vertices do not consume the refinement budget.
+            int remainingExtraSamples = ExtraSamplesPerRing;
+            var result = new List<SurfaceSample>(segmentCount + 1);
+            Point3d start = polyline.GetPointAtParameter(0);
+            SurfaceSample startSample = CreateSample(start, surface, coordinateOffset);
+            result.Add(startSample);
             for (int segment = 0; segment < segmentCount; segment++)
             {
                 double startParameter = segment;
                 double endParameter = segment + 1.0;
-                Point3d start = polyline.GetPointAtParameter(startParameter);
                 Point3d end = polyline.GetPointAtParameter(endParameter);
-                SurfaceSample startSample = result[result.Count - 1];
-                SurfaceSample endSample = CreateSample(
-                    end, surface, coordinateOffset);
+                SurfaceSample endSample = polyline.Closed && segment == segmentCount - 1
+                    ? result[0]
+                    : CreateSample(end, surface, coordinateOffset);
                 AppendSegment(
                     polyline,
                     surface,
@@ -134,14 +152,16 @@ namespace SolidsFromPolylines
                     startSample,
                     endSample,
                     tolerance,
-                    maximumDepth,
-                    maximumVertices,
+                    MaximumSubdivisionDepth,
+                    ref remainingExtraSamples,
                     result);
+                start = end;
+                startSample = endSample;
             }
 
             if (result.Count > 1 &&
                 DistanceSquared(result[0], result[result.Count - 1]) <=
-                    tolerance * tolerance)
+                    TopologyTolerance * TopologyTolerance)
             {
                 result.RemoveAt(result.Count - 1);
             }
@@ -167,7 +187,7 @@ namespace SolidsFromPolylines
             SurfaceSample endSample,
             double tolerance,
             int depth,
-            int maximumVertices,
+            ref int remainingExtraSamples,
             List<SurfaceSample> result)
         {
             double middleParameter = (startParameter + endParameter) / 2.0;
@@ -184,32 +204,36 @@ namespace SolidsFromPolylines
             double shapeError = middlePoint.DistanceTo(
                 new Point3d(chordMiddle.X, chordMiddle.Y, middlePoint.Z));
 
-            if (depth > 0 &&
-                (surfaceError > tolerance || shapeError > tolerance))
+            if (surfaceError > tolerance || shapeError > tolerance)
             {
+                if (depth == 0 || remainingExtraSamples == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Boundary refinement could not reach {tolerance:G4} drawing units. " +
+                        "Split the boundary or use Fast planar if a flat base is acceptable.");
+                }
+
+                remainingExtraSamples--;
                 AppendSegment(
                     polyline, surface, coordinateOffset,
                     startParameter, middleParameter,
                     startPoint, middlePoint,
                     startSample, middleSample,
-                    tolerance, depth - 1, maximumVertices, result);
+                    tolerance, depth - 1, ref remainingExtraSamples, result);
                 AppendSegment(
                     polyline, surface, coordinateOffset,
                     middleParameter, endParameter,
                     middlePoint, endPoint,
                     middleSample, endSample,
-                    tolerance, depth - 1, maximumVertices, result);
+                    tolerance, depth - 1, ref remainingExtraSamples, result);
                 return;
             }
 
-            if (result.Count >= maximumVertices)
+            if (DistanceSquared(result[result.Count - 1], endSample) >
+                TopologyTolerance * TopologyTolerance)
             {
-                throw new InvalidOperationException(
-                    $"The marking boundary needs more than {maximumVertices} " +
-                    "surface samples to meet the elevation tolerance.");
+                result.Add(endSample);
             }
-
-            result.Add(endSample);
         }
 
         private static SurfaceSample CreateSample(
@@ -230,34 +254,31 @@ namespace SolidsFromPolylines
                 elevation);
         }
 
-        private static List<IndexedSample> MergeHoles(
+        private static List<SurfaceSample> MergeHoles(
             List<SurfaceSample> outer,
             List<List<SurfaceSample>> holes,
             double tolerance)
         {
-            var polygon = ToIndexedSamples(outer, 0);
-            EnsureCounterClockwise(polygon);
-            for (int holeIndex = 0; holeIndex < holes.Count; holeIndex++)
+            var polygon = outer;
+            foreach (List<SurfaceSample> hole in holes)
             {
-                var hole = ToIndexedSamples(holes[holeIndex], holeIndex + 1);
-                EnsureClockwise(hole);
                 polygon = BridgeHole(polygon, hole, tolerance);
             }
 
             return polygon;
         }
 
-        private static List<IndexedSample> BridgeHole(
-            List<IndexedSample> polygon,
-            List<IndexedSample> hole,
+        private static List<SurfaceSample> BridgeHole(
+            List<SurfaceSample> polygon,
+            List<SurfaceSample> hole,
             double tolerance)
         {
             int holeIndex = 0;
             for (int index = 1; index < hole.Count; index++)
             {
-                if (hole[index].Sample.X > hole[holeIndex].Sample.X ||
-                    hole[index].Sample.X == hole[holeIndex].Sample.X &&
-                    hole[index].Sample.Y < hole[holeIndex].Sample.Y)
+                if (hole[index].X > hole[holeIndex].X ||
+                    hole[index].X == hole[holeIndex].X &&
+                    hole[index].Y < hole[holeIndex].Y)
                 {
                     holeIndex = index;
                 }
@@ -268,7 +289,7 @@ namespace SolidsFromPolylines
             for (int index = 0; index < polygon.Count; index++)
             {
                 double distance = DistanceSquared(
-                    polygon[index].Sample, hole[holeIndex].Sample);
+                    polygon[index], hole[holeIndex]);
                 if (distance < bestDistance && IsBridgeVisible(
                         polygon, hole, index, holeIndex, tolerance))
                 {
@@ -283,7 +304,7 @@ namespace SolidsFromPolylines
                     "Could not connect a nested boundary into the sampled mesh.");
             }
 
-            var result = new List<IndexedSample>();
+            var result = new List<SurfaceSample>();
             for (int index = 0; index <= polygonIndex; index++)
             {
                 result.Add(polygon[index]);
@@ -299,25 +320,24 @@ namespace SolidsFromPolylines
                 result.Add(polygon[index]);
             }
 
-            EnsureCounterClockwise(result);
             return result;
         }
 
         private static bool IsBridgeVisible(
-            List<IndexedSample> polygon,
-            List<IndexedSample> hole,
+            List<SurfaceSample> polygon,
+            List<SurfaceSample> hole,
             int polygonIndex,
             int holeIndex,
             double tolerance)
         {
-            SurfaceSample start = polygon[polygonIndex].Sample;
-            SurfaceSample end = hole[holeIndex].Sample;
-            foreach (List<IndexedSample> ring in new[] { polygon, hole })
+            SurfaceSample start = polygon[polygonIndex];
+            SurfaceSample end = hole[holeIndex];
+            foreach (List<SurfaceSample> ring in new[] { polygon, hole })
             {
                 for (int index = 0; index < ring.Count; index++)
                 {
-                    SurfaceSample first = ring[index].Sample;
-                    SurfaceSample second = ring[(index + 1) % ring.Count].Sample;
+                    SurfaceSample first = ring[index];
+                    SurfaceSample second = ring[(index + 1) % ring.Count];
                     if (SharesEndpoint(start, end, first, second, tolerance))
                     {
                         continue;
@@ -339,7 +359,7 @@ namespace SolidsFromPolylines
         }
 
         private static List<Triangle> Triangulate(
-            List<IndexedSample> polygon,
+            List<SurfaceSample> polygon,
             double tolerance)
         {
             var remaining = new List<int>();
@@ -349,8 +369,7 @@ namespace SolidsFromPolylines
             }
 
             var triangles = new List<Triangle>();
-            int guard = polygon.Count * polygon.Count;
-            while (remaining.Count > 3 && guard-- > 0)
+            while (remaining.Count > 3)
             {
                 bool clipped = false;
                 for (int current = 0; current < remaining.Count; current++)
@@ -358,9 +377,9 @@ namespace SolidsFromPolylines
                     int previous = remaining[
                         (current + remaining.Count - 1) % remaining.Count];
                     int next = remaining[(current + 1) % remaining.Count];
-                    if (Cross(polygon[previous].Sample,
-                              polygon[remaining[current]].Sample,
-                              polygon[next].Sample) <= tolerance * tolerance ||
+                    if (Cross(polygon[previous],
+                              polygon[remaining[current]],
+                              polygon[next]) <= tolerance * tolerance ||
                         ContainsOtherPoint(
                             polygon, remaining, previous, remaining[current], next,
                             tolerance))
@@ -381,35 +400,38 @@ namespace SolidsFromPolylines
                 }
             }
 
-            if (remaining.Count == 3)
+            if (Cross(polygon[remaining[0]], polygon[remaining[1]],
+                      polygon[remaining[2]]) <= tolerance * tolerance)
             {
-                triangles.Add(new Triangle(
-                    remaining[0], remaining[1], remaining[2]));
+                throw new InvalidOperationException(
+                    "The sampled marking boundary produced a degenerate triangle.");
             }
 
+            triangles.Add(new Triangle(remaining[0], remaining[1], remaining[2]));
             return triangles;
         }
 
         private static bool ContainsOtherPoint(
-            List<IndexedSample> polygon,
+            List<SurfaceSample> polygon,
             List<int> remaining,
             int first,
             int middle,
             int last,
             double tolerance)
         {
-            SurfaceSample a = polygon[first].Sample;
-            SurfaceSample b = polygon[middle].Sample;
-            SurfaceSample c = polygon[last].Sample;
+            SurfaceSample a = polygon[first];
+            SurfaceSample b = polygon[middle];
+            SurfaceSample c = polygon[last];
             foreach (int index in remaining)
             {
-                if (index == first || index == middle || index == last)
+                SurfaceSample point = polygon[index];
+                if (ReferenceEquals(point, a) || ReferenceEquals(point, b) ||
+                    ReferenceEquals(point, c))
                 {
                     continue;
                 }
 
-                if (PointInTriangle(
-                        polygon[index].Sample, a, b, c, tolerance))
+                if (PointInTriangle(point, a, b, c, tolerance))
                 {
                     return true;
                 }
@@ -420,33 +442,16 @@ namespace SolidsFromPolylines
 
         private static void AddBoundaryFaces(
             Int32Collection faces,
-            List<IndexedSample> polygon,
+            Dictionary<SurfaceSample, int> meshIndices,
             List<SurfaceSample> ring,
             int topOffset)
         {
             for (int index = 0; index < ring.Count; index++)
             {
-                int first = FindSampleIndex(polygon, ring[index]);
-                int second = FindSampleIndex(
-                    polygon, ring[(index + 1) % ring.Count]);
+                int first = meshIndices[ring[index]];
+                int second = meshIndices[ring[(index + 1) % ring.Count]];
                 AddFace(faces, first, second, topOffset + second, topOffset + first);
             }
-        }
-
-        private static int FindSampleIndex(
-            List<IndexedSample> polygon,
-            SurfaceSample sample)
-        {
-            for (int index = 0; index < polygon.Count; index++)
-            {
-                if (ReferenceEquals(polygon[index].Sample, sample))
-                {
-                    return index;
-                }
-            }
-
-            throw new InvalidOperationException(
-                "The sampled boundary topology is inconsistent.");
         }
 
         private static void AddFace(Int32Collection faces, params int[] indices)
@@ -458,42 +463,13 @@ namespace SolidsFromPolylines
             }
         }
 
-        private static List<IndexedSample> ToIndexedSamples(
-            List<SurfaceSample> samples,
-            int ringIndex)
-        {
-            var result = new List<IndexedSample>(samples.Count);
-            for (int index = 0; index < samples.Count; index++)
-            {
-                result.Add(new IndexedSample(samples[index], ringIndex, index));
-            }
-
-            return result;
-        }
-
-        private static void EnsureCounterClockwise(List<IndexedSample> polygon)
-        {
-            if (SignedArea(polygon) < 0)
-            {
-                polygon.Reverse();
-            }
-        }
-
-        private static void EnsureClockwise(List<IndexedSample> polygon)
-        {
-            if (SignedArea(polygon) > 0)
-            {
-                polygon.Reverse();
-            }
-        }
-
-        private static double SignedArea(List<IndexedSample> polygon)
+        private static double SignedArea(List<SurfaceSample> polygon)
         {
             double area = 0;
             for (int index = 0; index < polygon.Count; index++)
             {
-                SurfaceSample first = polygon[index].Sample;
-                SurfaceSample second = polygon[(index + 1) % polygon.Count].Sample;
+                SurfaceSample first = polygon[index];
+                SurfaceSample second = polygon[(index + 1) % polygon.Count];
                 area += first.X * second.Y - second.X * first.Y;
             }
 
@@ -519,22 +495,23 @@ namespace SolidsFromPolylines
             double firstCross = Cross(first, second, point);
             double secondCross = Cross(second, third, point);
             double thirdCross = Cross(third, first, point);
-            return firstCross >= -tolerance &&
-                   secondCross >= -tolerance &&
-                   thirdCross >= -tolerance;
+            double areaTolerance = tolerance * tolerance;
+            return firstCross >= -areaTolerance &&
+                   secondCross >= -areaTolerance &&
+                   thirdCross >= -areaTolerance;
         }
 
         private static bool PointInPolygon(
             SurfaceSample point,
-            List<IndexedSample> polygon)
+            List<SurfaceSample> polygon)
         {
             bool inside = false;
             for (int index = 0, previous = polygon.Count - 1;
                  index < polygon.Count;
                  previous = index++)
             {
-                SurfaceSample first = polygon[index].Sample;
-                SurfaceSample second = polygon[previous].Sample;
+                SurfaceSample first = polygon[index];
+                SurfaceSample second = polygon[previous];
                 if ((first.Y > point.Y) != (second.Y > point.Y) &&
                     point.X < (second.X - first.X) *
                         (point.Y - first.Y) / (second.Y - first.Y) + first.X)
@@ -588,20 +565,6 @@ namespace SolidsFromPolylines
         private static bool IsFinite(double value)
         {
             return !double.IsNaN(value) && !double.IsInfinity(value);
-        }
-
-        private sealed class IndexedSample
-        {
-            public IndexedSample(SurfaceSample sample, int ring, int index)
-            {
-                Sample = sample;
-                Ring = ring;
-                Index = index;
-            }
-
-            public SurfaceSample Sample { get; }
-            public int Ring { get; }
-            public int Index { get; }
         }
 
         private sealed class SurfaceSample

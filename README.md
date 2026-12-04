@@ -88,11 +88,12 @@ For the current end-user workflow, see
   is converted to a solid, so it does not enumerate or Boolean-unite TIN
   facets. The optional fast planar surface mode uses one representative TIN
   elevation per boundary. The signed
-  thickness remains vertical: positive extends upward from the TIN and negative downward. The selected TIN must cover the
-  entire marking region; incomplete coverage fails the group rather than
-  creating a partial solid. Boundary sampling uses a 1 mm-scale adaptive
-  elevation tolerance and caps each loop at 256 samples. Custom elevation retains the planar extrusion
-  workflow. When nested boundaries are detected, choose whether to create the
+  thickness remains vertical: positive extends upward from the TIN and negative
+  downward. The TIN must cover the sampled boundary points. The mesh interpolates
+  across the interior rather than following interior TIN breaklines. Boundary
+  sampling uses a 1 mm-scale tolerance and allows up to 4,096 extra samples per
+  loop, in addition to the original vertices. Custom elevation retains the planar
+  extrusion workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
   unrelated boundaries. Open or non-horizontal polylines are skipped and

@@ -1097,8 +1097,6 @@ namespace SolidsFromPolylines
             }
 
             Editor editor = document.Editor;
-            List<SurfaceChoice> surfaces = GetSurfaces(document.Database);
-
             PromptDoubleResult heightResult = editor.GetDouble(
                 new PromptDoubleOptions(
                     "\nEnter signed marking thickness (positive above surface, negative below): ")
@@ -1213,7 +1211,7 @@ namespace SolidsFromPolylines
             SurfaceChoice chosenSurface;
             double? customElevation;
             bool fastPlanarSurface;
-            using (var surfaceDialog = new SurfaceSelectionDialog(surfaces))
+            using (var surfaceDialog = new SurfaceSelectionDialog(GetSurfaces(document.Database)))
             {
                 if (Autodesk.AutoCAD.ApplicationServices.Application
                         .ShowModalDialog(surfaceDialog) != Forms.DialogResult.OK)
@@ -4147,8 +4145,7 @@ namespace SolidsFromPolylines
                         holes.ConvertAll(hole => hole.Boundary),
                         surface,
                         height,
-                        solidTolerance,
-                        coordinateOffset)
+                        solidTolerance)
                 };
             }
         }
@@ -4811,53 +4808,72 @@ namespace SolidsFromPolylines
     [SupportedOSPlatform("windows")]
     internal sealed class SurfaceSelectionDialog : Forms.Form
     {
-        private readonly Forms.CheckBox customElevationCheckBox;
-        private readonly Forms.CheckBox fastPlanarCheckBox;
+        private readonly Forms.RadioButton customElevationMode;
+        private readonly Forms.RadioButton fastPlanarMode;
+        private readonly Forms.ListBox surfaceList;
         private readonly Forms.NumericUpDown elevationInput;
 
         public SurfaceSelectionDialog(List<SurfaceChoice> surfaces)
         {
-            Text = "Select Finished-Level TIN Surface";
+            Text = "Marking Solid Elevation";
             FormBorderStyle = Forms.FormBorderStyle.FixedDialog;
             StartPosition = Forms.FormStartPosition.CenterParent;
             ShowInTaskbar = false;
             MaximizeBox = false;
             MinimizeBox = false;
             AutoScaleMode = Forms.AutoScaleMode.Font;
-            ClientSize = new Drawing.Size(460, 355);
+            AutoSize = true;
+            AutoSizeMode = Forms.AutoSizeMode.GrowAndShrink;
+            DoubleBuffered = true;
 
-            var instructionLabel = new Forms.Label
+            var layout = new Forms.TableLayoutPanel
             {
                 AutoSize = true,
-                Location = new Drawing.Point(14, 14),
-                Text = "Choose a finished-level TIN surface or set a custom elevation:"
+                AutoSizeMode = Forms.AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                Dock = Forms.DockStyle.Fill,
+                Padding = new Forms.Padding(14)
             };
-            var surfaceList = new Forms.ListBox
+            bool hasSurfaces = surfaces.Count > 0;
+            var surfaceLabel = new Forms.Label
             {
-                Location = new Drawing.Point(14, 44),
-                Size = new Drawing.Size(432, 155),
-                Anchor = Forms.AnchorStyles.Top |
-                    Forms.AnchorStyles.Left |
-                    Forms.AnchorStyles.Right,
+                AutoSize = true,
+                Text = hasSurfaces ? "Finished-level TIN surface" : "No TIN surfaces in this drawing."
+            };
+            surfaceList = new Forms.ListBox
+            {
+                Dock = Forms.DockStyle.Fill,
+                Size = new Drawing.Size(420, 145),
+                MinimumSize = new Drawing.Size(420, 145),
+                IntegralHeight = false,
+                HorizontalScrollbar = true,
                 DisplayMember = nameof(SurfaceChoice.Name)
             };
-            customElevationCheckBox = new Forms.CheckBox
+            surfaceList.Items.AddRange(surfaces.ToArray());
+            if (hasSurfaces)
+            {
+                surfaceList.SelectedIndex = 0;
+            }
+
+            var sampledMode = new Forms.RadioButton
             {
                 AutoSize = true,
-                Location = new Drawing.Point(14, 207),
-                Text = "Use custom elevation"
+                Text = "Sampled TIN (follows the boundary elevations)",
+                Enabled = hasSurfaces,
+                Checked = hasSurfaces
             };
-            fastPlanarCheckBox = new Forms.CheckBox
+            fastPlanarMode = new Forms.RadioButton
             {
                 AutoSize = true,
-                Location = new Drawing.Point(14, 262),
-                Text = "Fast planar surface mode"
+                Text = "Fast planar (one TIN elevation per marking)",
+                Enabled = hasSurfaces
             };
-            var elevationLabel = new Forms.Label
+            customElevationMode = new Forms.RadioButton
             {
                 AutoSize = true,
-                Location = new Drawing.Point(34, 292),
-                Text = "Elevation:"
+                Text = "Custom elevation:",
+                Checked = !hasSurfaces,
+                Anchor = Forms.AnchorStyles.Left
             };
             elevationInput = new Forms.NumericUpDown
             {
@@ -4865,113 +4881,66 @@ namespace SolidsFromPolylines
                 Increment = 0.1M,
                 Minimum = decimal.MinValue,
                 Maximum = decimal.MaxValue,
-                Location = new Drawing.Point(105, 288),
-                Size = new Drawing.Size(150, 23),
-                Enabled = false
+                Width = 150
             };
-            var resultLabel = new Forms.Label
+            var modes = new Forms.TableLayoutPanel
             {
                 AutoSize = true,
-                Location = new Drawing.Point(14, 327),
-                Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Left,
-                Text = $"{surfaces.Count} TIN surface(s)"
+                ColumnCount = 2,
+                Margin = new Forms.Padding(0, 8, 0, 0)
             };
+            modes.Controls.Add(sampledMode, 0, 0);
+            modes.SetColumnSpan(sampledMode, 2);
+            modes.Controls.Add(fastPlanarMode, 0, 1);
+            modes.SetColumnSpan(fastPlanarMode, 2);
+            modes.Controls.Add(customElevationMode, 0, 2);
+            modes.Controls.Add(elevationInput, 1, 2);
+
             var okButton = new Forms.Button
             {
+                AutoSize = true,
                 DialogResult = Forms.DialogResult.OK,
-                Location = new Drawing.Point(290, 331),
-                Size = new Drawing.Size(75, 28),
-                Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Right,
                 Text = "OK"
             };
             var cancelButton = new Forms.Button
             {
+                AutoSize = true,
                 DialogResult = Forms.DialogResult.Cancel,
-                Location = new Drawing.Point(371, 331),
-                Size = new Drawing.Size(75, 28),
-                Anchor = Forms.AnchorStyles.Bottom | Forms.AnchorStyles.Right,
                 Text = "Cancel"
             };
+            var buttons = new Forms.FlowLayoutPanel
+            {
+                AutoSize = true,
+                Anchor = Forms.AnchorStyles.Right,
+                Margin = new Forms.Padding(0, 8, 0, 0),
+                WrapContents = false
+            };
+            buttons.Controls.Add(okButton);
+            buttons.Controls.Add(cancelButton);
 
-            Controls.Add(instructionLabel);
-            Controls.Add(surfaceList);
-            Controls.Add(customElevationCheckBox);
-            Controls.Add(fastPlanarCheckBox);
-            Controls.Add(elevationLabel);
-            Controls.Add(elevationInput);
-            Controls.Add(resultLabel);
-            Controls.Add(okButton);
-            Controls.Add(cancelButton);
+            layout.Controls.Add(surfaceLabel, 0, 0);
+            layout.Controls.Add(surfaceList, 0, 1);
+            layout.Controls.Add(modes, 0, 2);
+            layout.Controls.Add(buttons, 0, 3);
+            Controls.Add(layout);
             AcceptButton = okButton;
             CancelButton = cancelButton;
 
-            foreach (SurfaceChoice surface in surfaces)
+            void UpdateElevationControls()
             {
-                surfaceList.Items.Add(surface);
+                surfaceList.Enabled = hasSurfaces && !UseCustomElevation;
+                elevationInput.Enabled = UseCustomElevation;
+                okButton.Enabled = UseCustomElevation || SelectedSurface != null;
             }
 
-            if (surfaceList.Items.Count > 0)
-            {
-                surfaceList.SelectedIndex = 0;
-            }
-
-            SelectedSurface = surfaceList.SelectedItem as SurfaceChoice;
-            okButton.Enabled = SelectedSurface != null;
-            int previousSurfaceIndex = surfaceList.SelectedIndex;
-            surfaceList.SelectedIndexChanged += (_, _) =>
-            {
-                if (!customElevationCheckBox.Checked)
-                {
-                    SelectedSurface = surfaceList.SelectedItem as SurfaceChoice;
-                    okButton.Enabled = SelectedSurface != null;
-                }
-            };
-            customElevationCheckBox.CheckedChanged += (_, _) =>
-            {
-                if (customElevationCheckBox.Checked)
-                {
-                    if (surfaceList.SelectedIndex >= 0)
-                    {
-                        previousSurfaceIndex = surfaceList.SelectedIndex;
-                    }
-
-                    surfaceList.SelectedIndex = -1;
-                    SelectedSurface = null;
-                    surfaceList.Enabled = false;
-                    elevationInput.Enabled = true;
-                }
-                else
-                {
-                    surfaceList.Enabled = true;
-                    elevationInput.Enabled = false;
-                    if (previousSurfaceIndex >= 0 &&
-                        previousSurfaceIndex < surfaceList.Items.Count)
-                    {
-                        surfaceList.SelectedIndex = previousSurfaceIndex;
-                    }
-                }
-
-                okButton.Enabled = customElevationCheckBox.Checked ||
-                    surfaceList.SelectedItem is SurfaceChoice;
-            };
-
-            fastPlanarCheckBox.CheckedChanged += (_, _) =>
-            {
-                if (fastPlanarCheckBox.Checked)
-                {
-                    customElevationCheckBox.Checked = false;
-                    customElevationCheckBox.Enabled = false;
-                }
-                else
-                {
-                    customElevationCheckBox.Enabled = true;
-                }
-            };
+            customElevationMode.CheckedChanged += (_, _) => UpdateElevationControls();
+            surfaceList.SelectedIndexChanged += (_, _) => UpdateElevationControls();
+            UpdateElevationControls();
         }
 
-        public SurfaceChoice SelectedSurface { get; private set; }
-        public bool UseCustomElevation => customElevationCheckBox.Checked;
-        public bool UseFastPlanarSurface => fastPlanarCheckBox.Checked;
+        public SurfaceChoice SelectedSurface => surfaceList.SelectedItem as SurfaceChoice;
+        public bool UseCustomElevation => customElevationMode.Checked;
+        public bool UseFastPlanarSurface => fastPlanarMode.Checked;
         public double CustomElevation => (double)elevationInput.Value;
     }
 
