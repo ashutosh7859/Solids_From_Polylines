@@ -128,19 +128,16 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 3. Enter a positive or negative thickness.
 4. Choose how to handle nested boundaries if any are found.
 
-With a TIN surface, the default balanced mode clips only nearby visible
-triangles to the marking region, so the solid top follows the surface facets
-without processing unrelated portions of the TIN. The TIN must cover the
-entire marking region; incomplete coverage fails the group instead of creating
-a partial solid. Enable **Fast planar surface mode** when performance is more
-important than following individual facets; it uses one representative TIN
-elevation for each boundary. Thickness remains vertical: a positive value
-extends upward from the TIN and a negative value extends downward.
-
-If Civil 3D rejects a facet Boolean, the command uses a planar fallback only
-when the local TIN elevation variation is negligible. Regions with material
-surface variation remain retained rather than producing a solid that could be
-misleading for clash detection.
+With a TIN surface, the default balanced mode adaptively samples elevations
+along the marking boundary and builds a closed sampled surface mesh that is
+converted to a solid. It does not enumerate or Boolean-unite TIN facets. The
+TIN must cover the entire marking region; incomplete coverage fails the group
+instead of creating a partial solid. Boundary sampling uses a 1 mm-scale
+adaptive elevation tolerance and caps each loop at 256 samples. Enable
+**Fast planar surface mode** when performance is more important than following
+surface variation; it uses one representative TIN elevation for each boundary.
+Thickness remains vertical: a positive value extends upward from the TIN and a
+negative value extends downward.
 
 Custom elevation disables surface selection and keeps the planar extrusion
 workflow. A positive thickness extrudes above the entered elevation; a negative

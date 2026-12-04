@@ -13,8 +13,6 @@ using Autodesk.Civil.ApplicationServices;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 using TinSurface = Autodesk.Civil.DatabaseServices.TinSurface;
-using TinSurfaceTriangle = Autodesk.Civil.DatabaseServices.TinSurfaceTriangle;
-using TinSurfaceTriangleCollection = Autodesk.Civil.DatabaseServices.TinSurfaceTriangleCollection;
 using TinSurfaceVertex = Autodesk.Civil.DatabaseServices.TinSurfaceVertex;
 
 [assembly: CommandClass(typeof(SolidsFromPolylines.MarkingCommands))]
@@ -1811,7 +1809,9 @@ namespace SolidsFromPolylines
             return Math.Abs(alignment - 1.0) <= GeometryTolerance;
         }
 
-        private static double GetSolidTolerance(List<Polyline> boundaries)
+        private static double GetSolidTolerance(
+            Database database,
+            List<Polyline> boundaries)
         {
             double scale = 1.0;
             foreach (Polyline boundary in boundaries)
@@ -1829,7 +1829,58 @@ namespace SolidsFromPolylines
                 }
             }
 
-            return Math.Max(GeometryTolerance * 100.0, scale * 1e-9);
+            double millimetersPerDrawingUnit =
+                GetMillimetersPerDrawingUnit(database);
+            double oneMillimeter = 1.0 / millimetersPerDrawingUnit;
+            return Math.Max(
+                GeometryTolerance * 100.0,
+                Math.Max(oneMillimeter, scale * 1e-9));
+        }
+
+        private static double GetMillimetersPerDrawingUnit(Database database)
+        {
+            string units = database.Insunits.ToString().ToLowerInvariant();
+            if (units.Contains("micron"))
+            {
+                return 0.001;
+            }
+
+            if (units.Contains("millimeter"))
+            {
+                return 1.0;
+            }
+
+            if (units.Contains("centimeter"))
+            {
+                return 10.0;
+            }
+
+            if (units.Contains("decimeter"))
+            {
+                return 100.0;
+            }
+
+            if (units.Contains("meter"))
+            {
+                return 1000.0;
+            }
+
+            if (units.Contains("inch"))
+            {
+                return 25.4;
+            }
+
+            if (units.Contains("foot") || units.Contains("feet"))
+            {
+                return 304.8;
+            }
+
+            if (units.Contains("yard"))
+            {
+                return 914.4;
+            }
+
+            return 1.0;
         }
 
         private static bool TryGetBatchPolylineWidth(
@@ -3616,11 +3667,7 @@ namespace SolidsFromPolylines
 
                 Vector3d coordinateOffset =
                     GetBoundaryCoordinateOffset(boundaries);
-                double solidTolerance = GetSolidTolerance(boundaries);
-                SurfaceTriangleIndex surfaceTriangles = surface == null ||
-                    fastPlanarSurface
-                    ? null
-                    : GetSurfaceTriangles(surface, coordinateOffset, solidTolerance);
+                double solidTolerance = GetSolidTolerance(database, boundaries);
                 var boundaryRegions = new List<BoundaryRegion>();
                 var failures = new List<BoundaryFailure>();
                 try
@@ -3712,53 +3759,58 @@ namespace SolidsFromPolylines
 
                         List<BoundaryRegion> holes = boundaryRegions.FindAll(
                             candidate => candidate.ParentIndex == boundaryRegion.Index);
-                        Solid3d solid = null;
+                        List<Solid3d> solids = null;
                         try
                         {
-                            solid = CreateBoundaryExtrusion(
+                            solids = CreateBoundaryExtrusion(
                                 boundaryRegion,
                                 holes,
                                 surface,
-                                surfaceTriangles,
                                 customElevation,
                                 height,
                                 coordinateOffset,
                                 solidTolerance,
                                 fastPlanarSurface);
 
-                            using (solid)
+                            foreach (Solid3d solid in solids)
                             {
-                                solid.SetDatabaseDefaults(database);
-                                solid.Layer = boundaryRegion.Boundary.Layer;
-                                owner.AppendEntity(solid);
-                                transaction.AddNewlyCreatedDBObject(solid, true);
-                                solidsCreated++;
-                                erasedBoundaryIds.Add(
-                                    boundaryRegion.Boundary.ObjectId);
-                                if (nestedMode != "AnnularInner")
+                                using (solid)
                                 {
-                                    foreach (BoundaryRegion hole in holes)
-                                    {
-                                        erasedBoundaryIds.Add(hole.Boundary.ObjectId);
-                                    }
+                                    solid.SetDatabaseDefaults(database);
+                                    solid.Layer = boundaryRegion.Boundary.Layer;
+                                    owner.AppendEntity(solid);
+                                    transaction.AddNewlyCreatedDBObject(solid, true);
+                                    solidsCreated++;
                                 }
-                                else
+                            }
+
+                            solids = null;
+                            erasedBoundaryIds.Add(boundaryRegion.Boundary.ObjectId);
+                            if (nestedMode != "AnnularInner")
+                            {
+                                foreach (BoundaryRegion hole in holes)
                                 {
-                                    foreach (BoundaryRegion hole in holes)
+                                    erasedBoundaryIds.Add(hole.Boundary.ObjectId);
+                                }
+                            }
+                            else
+                            {
+                                foreach (BoundaryRegion hole in holes)
+                                {
+                                    List<Solid3d> innerSolids = null;
+                                    try
                                     {
-                                        Solid3d innerSolid = null;
-                                        try
+                                        innerSolids = CreateBoundaryExtrusion(
+                                            hole,
+                                            new List<BoundaryRegion>(),
+                                            surface,
+                                            customElevation,
+                                            innerHeight,
+                                            coordinateOffset,
+                                            solidTolerance,
+                                            fastPlanarSurface);
+                                        foreach (Solid3d innerSolid in innerSolids)
                                         {
-                                            innerSolid = CreateBoundaryExtrusion(
-                                                hole,
-                                                new List<BoundaryRegion>(),
-                                                surface,
-                                                surfaceTriangles,
-                                                customElevation,
-                                                innerHeight,
-                                                coordinateOffset,
-                                                solidTolerance,
-                                                fastPlanarSurface);
                                             using (innerSolid)
                                             {
                                                 innerSolid.SetDatabaseDefaults(database);
@@ -3767,25 +3819,26 @@ namespace SolidsFromPolylines
                                                 transaction.AddNewlyCreatedDBObject(
                                                     innerSolid, true);
                                                 solidsCreated++;
-                                                erasedBoundaryIds.Add(
-                                                    hole.Boundary.ObjectId);
                                             }
                                         }
-                                        catch (System.Exception innerException)
-                                        {
-                                            innerSolid?.Dispose();
-                                            failures.Add(new BoundaryFailure(
-                                                hole.Boundary.ObjectId,
-                                                $"The annular solid was created, but " +
-                                                $"the inner solid failed: {innerException.Message}"));
-                                        }
+
+                                        innerSolids = null;
+                                        erasedBoundaryIds.Add(hole.Boundary.ObjectId);
+                                    }
+                                    catch (System.Exception innerException)
+                                    {
+                                        DisposeSolids(innerSolids);
+                                        failures.Add(new BoundaryFailure(
+                                            hole.Boundary.ObjectId,
+                                            $"The annular solid was created, but " +
+                                            $"the inner solid failed: {innerException.Message}"));
                                     }
                                 }
                             }
                         }
                         catch (System.Exception exception)
                         {
-                            solid?.Dispose();
+                            DisposeSolids(solids);
                             failures.Add(new BoundaryFailure(
                                 boundaryRegion.Boundary.ObjectId,
                                 exception.Message));
@@ -4031,11 +4084,10 @@ namespace SolidsFromPolylines
             return point.DistanceTo(start + (segment * parameter));
         }
 
-        private static Solid3d CreateBoundaryExtrusion(
+        private static List<Solid3d> CreateBoundaryExtrusion(
             BoundaryRegion boundaryRegion,
             List<BoundaryRegion> holes,
             TinSurface surface,
-            SurfaceTriangleIndex surfaceTriangles,
             double? customElevation,
             double height,
             Vector3d coordinateOffset,
@@ -4074,65 +4126,30 @@ namespace SolidsFromPolylines
                     double baseElevation = customElevation ??
                         FindRepresentativeSurfaceElevation(
                             surface, region, coordinateOffset);
-                    return CreatePlanarSolid(
+                    return new List<Solid3d> { CreatePlanarSolid(
                         region,
                         boundaryRegion.Elevation,
                         baseElevation,
                         height,
-                        coordinateOffset);
+                        coordinateOffset) };
                 }
 
-                if (surface == null || surfaceTriangles == null)
+                if (surface == null)
                 {
                     throw new InvalidOperationException(
                         "A TIN surface or custom elevation must be selected.");
                 }
 
-                try
+                return new List<Solid3d>
                 {
-                    return CreateSurfaceConformingExtrusion(
-                        region,
-                        surfaceTriangles,
-                        boundaryRegion.Elevation,
+                    AdaptiveSurfaceSolidBuilder.Create(
+                        boundaryRegion.Boundary,
+                        holes.ConvertAll(hole => hole.Boundary),
+                        surface,
                         height,
-                        coordinateOffset,
-                        solidTolerance);
-                }
-                catch (FacetModelingException facetException)
-                {
-                    try
-                    {
-                        if (!surfaceTriangles.TryGetElevationRange(
-                                region.GeometricExtents,
-                                out double minimumElevation,
-                                out double maximumElevation) ||
-                            maximumElevation - minimumElevation >
-                                Math.Max(solidTolerance * 10.0,
-                                    GeometryTolerance * 100.0))
-                        {
-                            throw new InvalidOperationException(
-                                "The TIN varies materially across this boundary; " +
-                                "a planar fallback was rejected to preserve surface " +
-                                "accuracy.");
-                        }
-
-                        double baseElevation = FindRepresentativeSurfaceElevation(
-                            surface, region, coordinateOffset);
-                        return CreatePlanarSolid(
-                            region,
-                            boundaryRegion.Elevation,
-                            baseElevation,
-                            height,
-                            coordinateOffset);
-                    }
-                    catch (System.Exception fallbackException)
-                    {
-                        throw new InvalidOperationException(
-                            $"Surface-following solid creation failed and its " +
-                            $"planar fallback also failed: {fallbackException.Message}",
-                            facetException);
-                    }
-                }
+                        solidTolerance,
+                        coordinateOffset)
+                };
             }
         }
 
@@ -4170,78 +4187,11 @@ namespace SolidsFromPolylines
             }
         }
 
-        private static SurfaceTriangleIndex GetSurfaceTriangles(
-            TinSurface surface,
-            Vector3d coordinateOffset,
-            double solidTolerance)
-        {
-            var result = new List<SurfaceTriangle>();
-            using (TinSurfaceTriangleCollection triangles =
-                   surface.GetTriangles(includeInvisible: false))
-            {
-                foreach (TinSurfaceTriangle triangle in triangles)
-                {
-                    using (triangle)
-                    {
-                        Point3d first;
-                        Point3d second;
-                        Point3d third;
-                        using (TinSurfaceVertex vertex = triangle.Vertex1)
-                        {
-                            first = vertex.Location - coordinateOffset;
-                        }
-
-                        using (TinSurfaceVertex vertex = triangle.Vertex2)
-                        {
-                            second = vertex.Location - coordinateOffset;
-                        }
-
-                        using (TinSurfaceVertex vertex = triangle.Vertex3)
-                        {
-                            third = vertex.Location - coordinateOffset;
-                        }
-
-                        if (!IsFinite(first.X) || !IsFinite(first.Y) ||
-                            !IsFinite(first.Z) || !IsFinite(second.X) ||
-                            !IsFinite(second.Y) || !IsFinite(second.Z) ||
-                            !IsFinite(third.X) || !IsFinite(third.Y) ||
-                            !IsFinite(third.Z))
-                        {
-                            throw new InvalidOperationException(
-                                "The selected TIN contains a non-finite vertex.");
-                        }
-
-                        Vector3d firstEdge = second - first;
-                        Vector3d secondEdge = third - first;
-                        double projectedArea = Math.Abs(
-                            (second.X - first.X) * (third.Y - first.Y) -
-                            (second.Y - first.Y) * (third.X - first.X)) * 0.5;
-                        if (projectedArea <= solidTolerance * solidTolerance ||
-                            firstEdge.CrossProduct(secondEdge).Length <=
-                                solidTolerance * solidTolerance)
-                        {
-                            continue;
-                        }
-
-                        result.Add(new SurfaceTriangle(first, second, third));
-                    }
-                }
-            }
-
-            return new SurfaceTriangleIndex(result, solidTolerance);
-        }
-
         private static double FindRepresentativeSurfaceElevation(
             TinSurface surface,
             Region region,
             Vector3d coordinateOffset)
         {
-            if (surface == null)
-            {
-                throw new InvalidOperationException(
-                    "A TIN surface is required for fast planar mode.");
-            }
-
             Extents3d extents = region.GeometricExtents;
             double x = (extents.MinPoint.X + extents.MaxPoint.X) / 2.0 +
                 coordinateOffset.X;
@@ -4256,236 +4206,6 @@ namespace SolidsFromPolylines
                 throw new InvalidOperationException(
                     $"The TIN has no elevation at the representative point " +
                     $"({x}, {y}): {exception.Message}", exception);
-            }
-        }
-
-        private static Solid3d CreateSurfaceConformingExtrusion(
-            Region markingRegion,
-            SurfaceTriangleIndex surfaceTriangles,
-            double regionElevation,
-            double height,
-            Vector3d coordinateOffset,
-            double solidTolerance)
-        {
-            double markingArea = GetRegionArea(markingRegion, regionElevation);
-            Extents3d markingExtents = markingRegion.GeometricExtents;
-            double coveredArea = 0;
-            var intersectingTriangles = new List<SurfaceTriangle>();
-            double minimumSurfaceElevation = double.MaxValue;
-            double maximumSurfaceElevation = double.MinValue;
-            Solid3d result = null;
-            bool coverageValidated = false;
-            using (var sweepOptions = new SweepOptions())
-            {
-                try
-                {
-                    foreach (SurfaceTriangle triangle in surfaceTriangles.Query(markingExtents))
-                    {
-                        if (!triangle.Intersects(markingExtents, solidTolerance))
-                        {
-                            continue;
-                        }
-
-                        try
-                        {
-                            using (Region triangleRegion =
-                                   CreateTriangleRegion(triangle, regionElevation))
-                            using (var clippedRegion = (Region)markingRegion.Clone())
-                            {
-                                clippedRegion.BooleanOperation(
-                                    BooleanOperationType.BoolIntersect,
-                                    triangleRegion);
-                                if (clippedRegion.IsNull)
-                                {
-                                    continue;
-                                }
-
-                                double intersectionArea = GetRegionAreaValue(
-                                    clippedRegion, regionElevation);
-                                coveredArea += intersectionArea;
-                                if (intersectionArea <= GeometryTolerance)
-                                {
-                                    continue;
-                                }
-
-                                intersectingTriangles.Add(triangle);
-                                minimumSurfaceElevation = Math.Min(
-                                    minimumSurfaceElevation,
-                                    Math.Min(
-                                        triangle.First.Z,
-                                        Math.Min(triangle.Second.Z, triangle.Third.Z)));
-                                maximumSurfaceElevation = Math.Max(
-                                    maximumSurfaceElevation,
-                                    Math.Max(
-                                        triangle.First.Z,
-                                        Math.Max(triangle.Second.Z, triangle.Third.Z)));
-                            }
-                        }
-                        catch (System.Exception exception)
-                        {
-                            throw new FacetModelingException(
-                                $"The TIN facet could not be intersected with " +
-                                $"the marking region: {exception.Message}");
-                        }
-                    }
-
-                    double coverageTolerance = Math.Max(
-                        solidTolerance, markingArea * 1e-8);
-                    double uncoveredArea = markingArea - coveredArea;
-                    if (uncoveredArea > coverageTolerance)
-                    {
-                        throw new InvalidOperationException(
-                            $"The selected TIN does not cover the entire marking " +
-                            $"region; uncovered plan area is {uncoveredArea}.");
-                    }
-
-                    if (uncoveredArea < -coverageTolerance)
-                    {
-                        throw new InvalidOperationException(
-                            "The selected TIN triangles overlap within the marking region.");
-                    }
-
-                    if (intersectingTriangles.Count == 0)
-                    {
-                        throw new InvalidOperationException(
-                            "The selected TIN has no visible triangles under the marking region.");
-                    }
-
-                    coverageValidated = true;
-
-                    double verticalRange =
-                        maximumSurfaceElevation - minimumSurfaceElevation;
-                    double margin = Math.Max(
-                        GeometryTolerance * 100,
-                        Math.Max(verticalRange, Math.Abs(height)) * 1e-6);
-                    double prismBase = minimumSurfaceElevation +
-                        Math.Min(0, height) - margin;
-                    double prismTop = maximumSurfaceElevation +
-                        Math.Max(0, height) + margin;
-                    double prismHeight = prismTop - prismBase;
-                    if (!IsFinite(prismBase) || !IsFinite(prismHeight) ||
-                        prismHeight <= GeometryTolerance)
-                    {
-                        throw new InvalidOperationException(
-                            "Could not determine a finite vertical range for the TIN prism.");
-                    }
-
-                    using (var prismRegion = (Region)markingRegion.Clone())
-                    {
-                        prismRegion.TransformBy(Matrix3d.Displacement(
-                            new Vector3d(
-                                0, 0, prismBase - regionElevation)));
-                        using (var markingPrism = new Solid3d())
-                        {
-                            markingPrism.Extrude(
-                                prismRegion, prismHeight, 0);
-                            foreach (SurfaceTriangle triangle in intersectingTriangles)
-                            {
-                                using (Region triangleRegion =
-                                       CreateSpatialTriangleRegion(triangle))
-                                {
-                                    var piece = new Solid3d();
-                                    try
-                                    {
-                                        piece.CreateExtrudedSolid(
-                                            triangleRegion,
-                                            new Vector3d(0, 0, height),
-                                            sweepOptions);
-                                        piece.BooleanOperation(
-                                            BooleanOperationType.BoolIntersect,
-                                            markingPrism);
-                                        if (result == null)
-                                        {
-                                            result = piece;
-                                            piece = null;
-                                        }
-                                        else
-                                        {
-                                            result.BooleanOperation(
-                                                BooleanOperationType.BoolUnite,
-                                                piece);
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        piece?.Dispose();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (result == null)
-                    {
-                        throw new InvalidOperationException(
-                            "The TIN prism did not intersect the marking region.");
-                    }
-
-                    result.TransformBy(Matrix3d.Displacement(coordinateOffset));
-                    return result;
-                }
-                catch
-                {
-                    result?.Dispose();
-                    if (coverageValidated)
-                    {
-                        throw new FacetModelingException(
-                            "The Civil 3D modeling kernel rejected a TIN facet " +
-                            "intersection or union.");
-                    }
-
-                    throw;
-                }
-            }
-        }
-
-        private static Region CreateTriangleRegion(
-            SurfaceTriangle triangle,
-            double elevation)
-        {
-            using (var polyline = new Polyline())
-            {
-                polyline.Closed = true;
-                polyline.Elevation = elevation;
-                polyline.AddVertexAt(0, new Point2d(triangle.First.X, triangle.First.Y), 0, 0, 0);
-                polyline.AddVertexAt(1, new Point2d(triangle.Second.X, triangle.Second.Y), 0, 0, 0);
-                polyline.AddVertexAt(2, new Point2d(triangle.Third.X, triangle.Third.Y), 0, 0, 0);
-
-                var curves = new DBObjectCollection { polyline };
-                DBObjectCollection regions = Region.CreateFromCurves(curves);
-                if (regions.Count != 1 || regions[0] is not Region region)
-                {
-                    DisposeAll(regions);
-                    throw new InvalidOperationException(
-                        "A visible TIN triangle could not be converted to a planar region.");
-                }
-
-                return region;
-            }
-        }
-
-        private static Region CreateSpatialTriangleRegion(
-            SurfaceTriangle triangle)
-        {
-            using (var vertices = new Point3dCollection
-                   {
-                       triangle.First,
-                       triangle.Second,
-                       triangle.Third
-                   })
-            using (var polyline = new Polyline3d(
-                       Poly3dType.SimplePoly, vertices, closed: true))
-            {
-                var curves = new DBObjectCollection { polyline };
-                DBObjectCollection regions = Region.CreateFromCurves(curves);
-                if (regions.Count != 1 || regions[0] is not Region region)
-                {
-                    DisposeAll(regions);
-                    throw new InvalidOperationException(
-                        "A visible TIN triangle could not be converted to a planar 3D region.");
-                }
-
-                return region;
             }
         }
 
@@ -4955,6 +4675,19 @@ namespace SolidsFromPolylines
             }
         }
 
+        private static void DisposeSolids(List<Solid3d> solids)
+        {
+            if (solids == null)
+            {
+                return;
+            }
+
+            foreach (Solid3d solid in solids)
+            {
+                solid?.Dispose();
+            }
+        }
+
         private static bool IsFinite(double value)
         {
             return !double.IsNaN(value) && !double.IsInfinity(value);
@@ -4972,14 +4705,6 @@ namespace SolidsFromPolylines
 
             public int SolidsCreated { get; }
             public List<BoundaryFailure> Failures { get; }
-        }
-
-        private sealed class FacetModelingException : InvalidOperationException
-        {
-            public FacetModelingException(string message)
-                : base(message)
-            {
-            }
         }
 
         private sealed class BoundaryFailure
@@ -5069,146 +4794,6 @@ namespace SolidsFromPolylines
             public int Depth { get; set; }
         }
 
-        private sealed class SurfaceTriangle
-        {
-            public SurfaceTriangle(Point3d first, Point3d second, Point3d third)
-            {
-                First = first;
-                Second = second;
-                Third = third;
-                MinX = Math.Min(first.X, Math.Min(second.X, third.X));
-                MinY = Math.Min(first.Y, Math.Min(second.Y, third.Y));
-                MaxX = Math.Max(first.X, Math.Max(second.X, third.X));
-                MaxY = Math.Max(first.Y, Math.Max(second.Y, third.Y));
-            }
-
-            public Point3d First { get; }
-            public Point3d Second { get; }
-            public Point3d Third { get; }
-            private double MinX { get; }
-            private double MinY { get; }
-            private double MaxX { get; }
-            private double MaxY { get; }
-
-            public double MinXValue => MinX;
-            public double MinYValue => MinY;
-            public double MaxXValue => MaxX;
-            public double MaxYValue => MaxY;
-
-            public bool Intersects(Extents3d extents, double tolerance)
-            {
-                return MinX <= extents.MaxPoint.X + tolerance &&
-                       MaxX + tolerance >= extents.MinPoint.X &&
-                       MinY <= extents.MaxPoint.Y + tolerance &&
-                       MaxY + tolerance >= extents.MinPoint.Y;
-            }
-        }
-
-        private sealed class SurfaceTriangleIndex
-        {
-            private readonly double cellSize;
-            private readonly Dictionary<long, List<SurfaceTriangle>> xBuckets =
-                new Dictionary<long, List<SurfaceTriangle>>();
-            private readonly double tolerance;
-
-            public SurfaceTriangleIndex(
-                List<SurfaceTriangle> triangles,
-                double tolerance)
-            {
-                this.tolerance = tolerance;
-                double minX = double.MaxValue;
-                double maxX = double.MinValue;
-                double minY = double.MaxValue;
-                double maxY = double.MinValue;
-                foreach (SurfaceTriangle triangle in triangles)
-                {
-                    minX = Math.Min(minX, triangle.MinXValue);
-                    maxX = Math.Max(maxX, triangle.MaxXValue);
-                    minY = Math.Min(minY, triangle.MinYValue);
-                    maxY = Math.Max(maxY, triangle.MaxYValue);
-                }
-
-                double span = Math.Max(maxX - minX, maxY - minY);
-                cellSize = Math.Max(tolerance * 100.0, span / 128.0);
-                if (!IsFinite(cellSize) || cellSize <= 0)
-                {
-                    cellSize = 1.0;
-                }
-
-                foreach (SurfaceTriangle triangle in triangles)
-                {
-                    long firstBucket = GetBucket(triangle.MinXValue);
-                    long lastBucket = GetBucket(triangle.MaxXValue);
-                    for (long bucket = firstBucket; bucket <= lastBucket; bucket++)
-                    {
-                        if (!xBuckets.TryGetValue(
-                                bucket, out List<SurfaceTriangle> values))
-                        {
-                            values = new List<SurfaceTriangle>();
-                            xBuckets.Add(bucket, values);
-                        }
-
-                        values.Add(triangle);
-                    }
-                }
-            }
-
-            public IEnumerable<SurfaceTriangle> Query(Extents3d extents)
-            {
-                var seen = new HashSet<SurfaceTriangle>();
-                long firstBucket = GetBucket(extents.MinPoint.X - tolerance);
-                long lastBucket = GetBucket(extents.MaxPoint.X + tolerance);
-                for (long bucket = firstBucket; bucket <= lastBucket; bucket++)
-                {
-                    if (!xBuckets.TryGetValue(
-                            bucket, out List<SurfaceTriangle> values))
-                    {
-                        continue;
-                    }
-
-                    foreach (SurfaceTriangle triangle in values)
-                    {
-                        if (!seen.Add(triangle) ||
-                            triangle.MaxXValue + tolerance < extents.MinPoint.X ||
-                            triangle.MinXValue - tolerance > extents.MaxPoint.X ||
-                            triangle.MaxYValue + tolerance < extents.MinPoint.Y ||
-                            triangle.MinYValue - tolerance > extents.MaxPoint.Y)
-                        {
-                            continue;
-                        }
-
-                        yield return triangle;
-                    }
-                }
-            }
-
-            public bool TryGetElevationRange(
-                Extents3d extents,
-                out double minimum,
-                out double maximum)
-            {
-                minimum = double.MaxValue;
-                maximum = double.MinValue;
-                bool found = false;
-                foreach (SurfaceTriangle triangle in Query(extents))
-                {
-                    minimum = Math.Min(minimum, Math.Min(
-                        triangle.First.Z,
-                        Math.Min(triangle.Second.Z, triangle.Third.Z)));
-                    maximum = Math.Max(maximum, Math.Max(
-                        triangle.First.Z,
-                        Math.Max(triangle.Second.Z, triangle.Third.Z)));
-                    found = true;
-                }
-
-                return found;
-            }
-
-            private long GetBucket(double x)
-            {
-                return (long)Math.Floor(x / cellSize);
-            }
-        }
     }
 
     internal sealed class SurfaceChoice

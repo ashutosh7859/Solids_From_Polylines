@@ -83,16 +83,15 @@ For the current end-user workflow, see
   unsupported curves are retained and reported.
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
-  (default 0). With a TIN, the default balanced mode clips nearby visible
-  triangles to each marking region, so the solid follows the TIN facets without
-  processing unrelated triangles for every boundary. The optional fast planar
-  surface mode uses one representative TIN elevation per boundary. The signed
+  (default 0). With a TIN, the default balanced mode adaptively samples
+  elevations along the marking boundary and builds a closed surface mesh that
+  is converted to a solid, so it does not enumerate or Boolean-unite TIN
+  facets. The optional fast planar surface mode uses one representative TIN
+  elevation per boundary. The signed
   thickness remains vertical: positive extends upward from the TIN and negative downward. The selected TIN must cover the
   entire marking region; incomplete coverage fails the group rather than
-  creating a partial solid. If Civil 3D rejects a facet Boolean, a planar
-  fallback is used only when local TIN elevation variation is negligible;
-  materially varying regions remain retained rather than creating an inaccurate
-  solid. Custom elevation retains the planar extrusion
+  creating a partial solid. Boundary sampling uses a 1 mm-scale adaptive
+  elevation tolerance and caps each loop at 256 samples. Custom elevation retains the planar extrusion
   workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
