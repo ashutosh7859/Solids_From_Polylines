@@ -171,7 +171,8 @@ namespace SolidsFromPolylines
                 }
 
                 double volume = result.MassProperties.Volume;
-                if (!IsFinite(volume) || Math.Abs(volume - expectedVolume) > expectedVolume * 1e-6)
+                if (!IsFinite(expectedVolume) || expectedVolume <= 0 ||
+                    !IsFinite(volume) || Math.Abs(volume - expectedVolume) > expectedVolume * 1e-6)
                     throw new InvalidOperationException("United prisms do not cover the sampled cap.");
                 return result;
             }

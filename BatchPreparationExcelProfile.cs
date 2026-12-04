@@ -13,6 +13,7 @@ namespace SolidsFromPolylines
 {
     internal static class BatchPreparationExcelProfile
     {
+        private const int MaximumPartCharacters = 4 * 1024 * 1024;
         private static readonly XNamespace SpreadsheetNamespace =
             "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
         private static readonly XNamespace DocumentRelationshipsNamespace =
@@ -34,8 +35,33 @@ namespace SolidsFromPolylines
 
         public static void Write(string filePath, BatchPreparationProfile profile)
         {
-            using var output = new FileStream(
-                filePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            string destination = Path.GetFullPath(filePath);
+            string temporary = Path.Combine(Path.GetDirectoryName(destination)!, Path.GetRandomFileName());
+            var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (output)
+                {
+                    WriteWorkbook(output, profile);
+                }
+                if (File.Exists(destination))
+                {
+                    File.Replace(temporary, destination, null);
+                }
+                else
+                {
+                    File.Move(temporary, destination);
+                }
+            }
+            catch
+            {
+                File.Delete(temporary);
+                throw;
+            }
+        }
+
+        private static void WriteWorkbook(Stream output, BatchPreparationProfile profile)
+        {
             using var archive = new ZipArchive(
                 output, ZipArchiveMode.Create);
             WriteXml(
@@ -154,7 +180,13 @@ namespace SolidsFromPolylines
         {
             try
             {
-                using ZipArchive archive = ZipFile.OpenRead(filePath);
+                using FileStream input = File.OpenRead(filePath);
+                if (input.Length > 16 * 1024 * 1024)
+                {
+                    throw new InvalidDataException("Profile workbooks must not exceed 16 MiB.");
+                }
+
+                using var archive = new ZipArchive(input, ZipArchiveMode.Read);
                 XDocument workbook = ReadXml(archive, "xl/workbook.xml");
                 XDocument relationships = ReadXml(
                     archive, "xl/_rels/workbook.xml.rels");
@@ -211,8 +243,9 @@ namespace SolidsFromPolylines
                     "The workbook worksheet is empty.");
             }
 
+            int remainingCellCharacters = MaximumPartCharacters;
             Dictionary<int, string> headerCells = ReadRow(
-                enumerator.Current, sharedStrings);
+                enumerator.Current, sharedStrings, ref remainingCellCharacters);
             var columns = new Dictionary<string, int>(
                 StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<int, string> cell in headerCells)
@@ -242,7 +275,7 @@ namespace SolidsFromPolylines
             while (enumerator.MoveNext())
             {
                 Dictionary<int, string> cells = ReadRow(
-                    enumerator.Current, sharedStrings);
+                    enumerator.Current, sharedStrings, ref remainingCellCharacters);
                 if (cells.Values.All(string.IsNullOrWhiteSpace))
                 {
                     continue;
@@ -261,7 +294,13 @@ namespace SolidsFromPolylines
                         $"The workbook has an unsupported schema version '{versionText}'.");
                 }
 
-                string layer = GetCell(cells, columns["Layer"]).Trim();
+                string layerCell = GetCell(cells, columns["Layer"]);
+                if (layerCell.Length > 255)
+                {
+                    throw new InvalidDataException("A layer name exceeds the 255-character limit.");
+                }
+
+                string layer = layerCell.Trim();
                 if (!double.TryParse(
                         GetCell(cells, columns["Source Width"]),
                         NumberStyles.Float,
@@ -331,7 +370,8 @@ namespace SolidsFromPolylines
 
         private static Dictionary<int, string> ReadRow(
             XElement row,
-            List<string> sharedStrings)
+            List<string> sharedStrings,
+            ref int remainingCellCharacters)
         {
             var cells = new Dictionary<int, string>();
             foreach (XElement cell in row.Elements(SpreadsheetNamespace + "c"))
@@ -350,12 +390,13 @@ namespace SolidsFromPolylines
                 {
                     value = string.Concat(
                         cell.Descendants(SpreadsheetNamespace + "t")
-                            .Select(text => text.Value));
+                            .Select(ReadTextValue));
                 }
                 else
                 {
-                    string rawValue = cell.Element(SpreadsheetNamespace + "v")?.Value
-                        ?? string.Empty;
+                    string rawValue = cell.Element(SpreadsheetNamespace + "v") is XElement valueElement
+                        ? ReadTextValue(valueElement)
+                        : string.Empty;
                     if (type == "s")
                     {
                         if (!int.TryParse(
@@ -378,6 +419,13 @@ namespace SolidsFromPolylines
                     }
                 }
 
+                // Shared-string references can expand well beyond the worksheet XML itself.
+                if (value.Length > remainingCellCharacters)
+                {
+                    throw new InvalidDataException("The worksheet contains too much expanded cell text.");
+                }
+
+                remainingCellCharacters -= value.Length;
                 if (!cells.TryAdd(column, value))
                 {
                     throw new InvalidDataException(
@@ -386,6 +434,16 @@ namespace SolidsFromPolylines
             }
 
             return cells;
+        }
+
+        private static string ReadTextValue(XElement element)
+        {
+            if (element.HasElements)
+            {
+                throw new InvalidDataException("A worksheet text value contains unexpected elements.");
+            }
+
+            return element.Value;
         }
 
         private static int GetColumnNumber(string reference)
@@ -398,7 +456,11 @@ namespace SolidsFromPolylines
                     break;
                 }
 
-                column = checked((column * 26) + (character - 'A' + 1));
+                column = (column * 26) + (character - 'A' + 1);
+                if (column > 16384)
+                {
+                    throw new InvalidDataException("A worksheet address exceeds the Excel column limit.");
+                }
             }
 
             if (column == 0)
@@ -426,7 +488,7 @@ namespace SolidsFromPolylines
                 .Elements(SpreadsheetNamespace + "si")
                 .Select(item => string.Concat(
                     item.Descendants(SpreadsheetNamespace + "t")
-                        .Select(text => text.Value)))
+                        .Select(ReadTextValue)))
                 .ToList()
                 ?? new List<string>();
         }
@@ -465,6 +527,7 @@ namespace SolidsFromPolylines
             return new XmlReaderSettings
             {
                 DtdProcessing = DtdProcessing.Prohibit,
+                MaxCharactersInDocument = MaximumPartCharacters,
                 XmlResolver = null
             };
         }

@@ -42,6 +42,7 @@ namespace SolidsFromPolylines
 
         public void Terminate()
         {
+            activeBatchPreparation?.Close();
 #if !NO_RIBBON
             SolidsRibbon.Terminate();
 #endif
@@ -594,6 +595,8 @@ namespace SolidsFromPolylines
                 document.Database.ObjectModified += OnObjectModified;
                 document.Database.ObjectErased += OnObjectErased;
                 document.Database.ObjectAppended += OnObjectAppended;
+                Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager
+                    .DocumentToBeDestroyed += OnDocumentClosing;
             }
 
             public void Show()
@@ -766,6 +769,21 @@ namespace SolidsFromPolylines
                 }
             }
 
+            private void OnDocumentClosing(object sender,
+                Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
+            {
+                if (e.Document == document)
+                {
+                    Close();
+                }
+            }
+
+            public void Close()
+            {
+                Dispose();
+                dialog.Close();
+            }
+
             public void Dispose()
             {
                 if (disposed)
@@ -774,6 +792,8 @@ namespace SolidsFromPolylines
                 }
 
                 disposed = true;
+                Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager
+                    .DocumentToBeDestroyed -= OnDocumentClosing;
                 document.Database.ObjectModified -= OnObjectModified;
                 document.Database.ObjectErased -= OnObjectErased;
                 document.Database.ObjectAppended -= OnObjectAppended;
@@ -833,6 +853,13 @@ namespace SolidsFromPolylines
                             {
                                 if (!disposed)
                                 {
+                                    if (Autodesk.AutoCAD.ApplicationServices.Application
+                                        .DocumentManager.MdiActiveDocument != document)
+                                    {
+                                        throw new InvalidOperationException(
+                                            "Activate the drawing that opened Batch Preparation before continuing.");
+                                    }
+
                                     action();
                                 }
 
@@ -912,6 +939,11 @@ namespace SolidsFromPolylines
 
             private void ShowError(string title, System.Exception exception)
             {
+                if (disposed)
+                {
+                    return;
+                }
+
                 document.Editor.WriteMessage(
                     $"\n{title}: {exception.Message}");
                 if (!dialog.IsDisposed)
@@ -1646,12 +1678,18 @@ namespace SolidsFromPolylines
             ObjectId layerId,
             Dictionary<ObjectId, ObjectId> definitionCopies,
             ref int definitionsCloned,
-            ref int nestedDefinitionsSkipped)
+            ref int nestedDefinitionsSkipped,
+            int depth = 0)
         {
             if (definitionCopies.TryGetValue(
                     sourceDefinitionId, out ObjectId copiedDefinitionId))
             {
                 return copiedDefinitionId;
+            }
+
+            if (depth >= 128)
+            {
+                throw new InvalidOperationException("Block nesting exceeds the supported depth of 128.");
             }
 
             var sourceDefinition = (BlockTableRecord)transaction.GetObject(
@@ -1687,7 +1725,7 @@ namespace SolidsFromPolylines
                     continue;
                 }
 
-                var copiedEntity = sourceEntity.Clone() as Entity;
+                using var copiedEntity = sourceEntity.Clone() as Entity;
                 if (copiedEntity == null)
                 {
                     throw new InvalidOperationException(
@@ -1715,7 +1753,7 @@ namespace SolidsFromPolylines
                                 layerId,
                                 definitionCopies,
                                 ref definitionsCloned,
-                                ref nestedDefinitionsSkipped);
+                                ref nestedDefinitionsSkipped, depth + 1);
                     }
                 }
 
@@ -2055,6 +2093,7 @@ namespace SolidsFromPolylines
                     }
                     else
                     {
+                        ValidateDashCount(totalLength, dashLength, gapLength);
                         double station = 0;
                         while (station < totalLength - GeometryTolerance)
                         {
@@ -2211,6 +2250,20 @@ namespace SolidsFromPolylines
             }
         }
 
+        private static void ValidateDashCount(double length, double dash, double gap)
+        {
+            if (!IsFinite(dash) || dash <= 0 || !IsFinite(gap) || gap <= 0)
+            {
+                throw new InvalidOperationException("Dash and gap lengths must be positive finite numbers.");
+            }
+
+            if (!IsFinite(length) || length / (dash + gap) > 10000)
+            {
+                throw new InvalidOperationException(
+                    "A marking cannot generate more than 10,000 dashes. Increase the spacing or split the source.");
+            }
+        }
+
         private static List<Polyline> CreateCircularDashBoundaries(
             Polyline source,
             Point2d center,
@@ -2229,6 +2282,7 @@ namespace SolidsFromPolylines
             }
 
             double circumference = 2.0 * Math.PI * radius;
+            ValidateDashCount(circumference, dashLength, gapLength);
             var boundaries = new List<Polyline>();
             try
             {
@@ -2780,15 +2834,15 @@ namespace SolidsFromPolylines
                     "The overlap repair produced an unsupported boundary curve.");
             }
 
-            double sweep = arc.EndAngle - arc.StartAngle;
-            while (sweep <= 0)
+            double sweep = (arc.EndAngle - arc.StartAngle) % (Math.PI * 2.0);
+            if (!IsFinite(sweep))
             {
-                sweep += Math.PI * 2.0;
+                throw new InvalidOperationException("The boundary arc has invalid angles.");
             }
 
-            while (sweep > Math.PI * 2.0)
+            if (sweep <= 0)
             {
-                sweep -= Math.PI * 2.0;
+                sweep += Math.PI * 2.0;
             }
 
             if (Math.Abs(sweep - Math.PI * 2.0) <= 1e-8)
