@@ -47,6 +47,7 @@ namespace SolidsFromPolylines
             public Polyline Pl;
             public P3[] Xy;
             public double Area;
+            public double Weld;
             public double MinX, MinY, MaxX, MaxY;
             public int Parent = -1;
             public double ParentArea = double.MaxValue;
@@ -229,7 +230,7 @@ namespace SolidsFromPolylines
             Database db, Transaction tr, IEnumerable<ObjectId> ids,
             double oneMm, List<Failure> failures)
         {
-            double weld = 0.1 * oneMm;
+            double defaultWeld = 0.1 * oneMm;
             var loops = new List<Loop>();
             foreach (ObjectId id in ids)
             {
@@ -243,16 +244,18 @@ namespace SolidsFromPolylines
                             "Boundary must be a closed horizontal polyline in the current space.");
                     }
 
-                    P3[] xy = Discretize(pl, oneMm, weld);
+                    double weld = defaultWeld;
+                    P3[] xy = Discretize(pl, oneMm, ref weld);
                     if (xy.Length < 3)
                     {
                         throw new InvalidOperationException(
-                            $"Only {xy.Length} outline points remain after welding at 0.1 mm " +
-                            $"({pl.NumberOfVertices} source vertices).");
+                            $"Only {xy.Length} distinct outline points remain even with " +
+                            $"short edges preserved ({pl.NumberOfVertices} source vertices; " +
+                            $"INSUNITS={db.Insunits}). Check for a doubled-back centerline.");
                     }
 
                     double area = Math.Abs(SignedArea(xy));
-                    if (!IsFinite(area) || area <= weld * weld)
+                    if (!IsFinite(area) || area <= defaultWeld * defaultWeld)
                     {
                         throw new InvalidOperationException(
                             $"Net XY area is {area / (oneMm * oneMm):G6} mm² " +
@@ -266,6 +269,7 @@ namespace SolidsFromPolylines
                         Pl = pl,
                         Xy = xy,
                         Area = area,
+                        Weld = weld,
                         MinX = xy.Min(v => v.X),
                         MaxX = xy.Max(v => v.X),
                         MinY = xy.Min(v => v.Y),
@@ -282,7 +286,7 @@ namespace SolidsFromPolylines
             return loops;
         }
 
-        private static P3[] Discretize(Polyline pl, double chordTol, double weld)
+        private static P3[] Discretize(Polyline pl, double chordTol, ref double weld)
         {
             int n = pl.NumberOfVertices;
             var pts = new List<P3>(n * 2);
@@ -331,6 +335,22 @@ namespace SolidsFromPolylines
                 }
             }
 
+            P3[] ring = Dedupe(pts, weld);
+            if (ring.Length >= 3 || pts.Count < 3)
+            {
+                return ring;
+            }
+
+            // A short end edge of a narrow strip is not a duplicate vertex.
+            for (int i = 0; i < pts.Count; i++)
+            {
+                double edge = Dist(pts[i], pts[(i + 1) % pts.Count]);
+                if (edge > 0)
+                {
+                    weld = Math.Min(weld, edge / 4);
+                }
+            }
+
             return Dedupe(pts, weld);
         }
 
@@ -368,8 +388,9 @@ namespace SolidsFromPolylines
                         break;
                     }
 
-                    TryNest(loops, ia, ib, tol);
-                    TryNest(loops, ib, ia, tol);
+                    double pairTol = Math.Min(loops[ia].Weld, loops[ib].Weld);
+                    TryNest(loops, ia, ib, pairTol);
+                    TryNest(loops, ib, ia, pairTol);
                 }
             }
 
@@ -461,7 +482,11 @@ namespace SolidsFromPolylines
 
             double vTol = Math.Max(oneMm, Math.Min(5 * oneMm, Math.Abs(thickness) / 2));
             double maxStep = 2000 * oneMm;
-            double weld = 0.1 * oneMm;
+            double weld = outer.Weld;
+            foreach (Loop hole in holes)
+            {
+                weld = Math.Min(weld, hole.Weld);
+            }
             string meshError = null;
 
             foreach (double relax in new[] { 1.0, 4.0 })

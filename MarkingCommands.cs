@@ -1175,7 +1175,11 @@ namespace SolidsFromPolylines
             }
 
             BoundarySelectionResult boundarySelection =
-                GetProcessableBoundarySelection(document.Database, selectedIds);
+                GetProcessableBoundarySelection(document.Database, selectedIds, editor);
+            if (boundarySelection == null)
+            {
+                return;
+            }
             foreach (BoundaryFailure failure in boundarySelection.Failures)
             {
                 MarkPolylineAsFailed(
@@ -3518,7 +3522,8 @@ namespace SolidsFromPolylines
 
         private static BoundarySelectionResult GetProcessableBoundarySelection(
             Database database,
-            List<ObjectId> selectedIds)
+            List<ObjectId> selectedIds,
+            Editor editor)
         {
             using (Transaction transaction =
                    database.TransactionManager.StartTransaction())
@@ -3581,7 +3586,6 @@ namespace SolidsFromPolylines
                         id, "The boundary must be horizontal and closed."));
                 }
 
-                var pairedOpenIds = new HashSet<ObjectId>();
                 var pairedClosedIds = new HashSet<ObjectId>();
                 foreach (BoundaryCandidate open in openCandidates)
                 {
@@ -3595,30 +3599,41 @@ namespace SolidsFromPolylines
                             continue;
                         }
 
-                        pairedOpenIds.Add(open.ObjectId);
                         pairedClosedIds.Add(closed.ObjectId);
-                        failures.Add(new BoundaryFailure(
-                            open.ObjectId,
-                            $"Its extents match closed boundary {closed.ObjectId.Handle}; " +
-                            "both were skipped because the annular pair may be incomplete."));
-                        failures.Add(new BoundaryFailure(
-                            closed.ObjectId,
-                            $"It may be paired with open boundary {open.ObjectId.Handle}; " +
-                            "both were skipped because the annular pair may be incomplete."));
                     }
                 }
 
                 foreach (BoundaryCandidate open in openCandidates)
                 {
-                    if (!pairedOpenIds.Contains(open.ObjectId))
+                    failures.Add(new BoundaryFailure(
+                        open.ObjectId, "An open polyline cannot bound a solid and was skipped."));
+                }
+
+                if (pairedClosedIds.Count > 0)
+                {
+                    var options = new PromptKeywordOptions(
+                        $"\n{pairedClosedIds.Count} closed boundary extents contain or are contained " +
+                        "by open selection(s). Possible incomplete rings " +
+                        "[Protect/ProcessClosed] <Protect>: ") { AllowNone = true };
+                    options.Keywords.Add("Protect");
+                    options.Keywords.Add("ProcessClosed");
+                    PromptResult choice = editor.GetKeywords(options);
+                    if (choice.Status != PromptStatus.OK && choice.Status != PromptStatus.None)
                     {
-                        failures.Add(new BoundaryFailure(
-                            open.ObjectId,
-                            "An open polyline cannot bound a solid and was skipped."));
+                        return null;
+                    }
+
+                    if (choice.StringResult != "ProcessClosed")
+                    {
+                        processableIds.RemoveAll(pairedClosedIds.Contains);
+                        foreach (ObjectId id in pairedClosedIds)
+                        {
+                            failures.Add(new BoundaryFailure(id,
+                                "Protected because it may belong to an incomplete annular pair."));
+                        }
                     }
                 }
 
-                processableIds.RemoveAll(id => pairedClosedIds.Contains(id));
                 return new BoundarySelectionResult(processableIds, failures);
             }
         }

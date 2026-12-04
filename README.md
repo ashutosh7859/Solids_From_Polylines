@@ -99,7 +99,8 @@ For the current end-user workflow, see
   unrelated boundaries. Open or non-horizontal polylines are skipped and
   retained while other valid boundaries continue. If an open polyline's
   extents contain or are contained by a selected closed boundary at the same
-  elevation, both are skipped as a possibly incomplete annular pair. Boundaries
+  elevation, Enter (`Protect`) skips the possible incomplete pair. Choose
+  `ProcessClosed` to ignore open polylines and process the closed selections. Boundaries
   are erased only after solid creation succeeds; failed or skipped boundaries
   are retained and colored yellow.
 - `MARKING_BLOCK` prompts for one 3D solid, then collects all 3D solids

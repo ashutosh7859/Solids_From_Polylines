@@ -156,9 +156,10 @@ Open or non-horizontal polylines are skipped and retained. Boundaries are erased
 only after successful solid creation. Failed or skipped boundaries remain in
 the drawing and are colored yellow.
 
-If an open polyline's extents overlap or contain a selected closed boundary at
-the same elevation, both are treated as a possibly incomplete annular pair and
-skipped.
+If an open polyline's extents contain or are contained by a closed boundary's
+extents at the same elevation, press Enter (`Protect`) to retain the possible
+incomplete pair. If the open polyline is unrelated, choose `ProcessClosed`
+to skip the open polyline and process the closed boundaries normally.
 
 ## MARKING_BLOCK
 
