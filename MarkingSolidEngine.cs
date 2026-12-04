@@ -1,0 +1,1260 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using TinSurface = Autodesk.Civil.DatabaseServices.TinSurface;
+
+namespace SolidsFromPolylines
+{
+    /// <summary>
+    /// Builds marking solids from prepared closed boundary polylines.
+    /// Pipeline: discretize in 2D, sample the TIN along boundaries, triangulate with
+    /// local (shortest-diagonal) ear clipping, validate the mesh, convert to a solid,
+    /// verify volume. Fallback: best-fit sloped plane extrusion.
+    /// </summary>
+    internal static class MarkingSolidEngine
+    {
+        public enum NestedMode { Annular, AnnularInner, Skip }
+
+        public sealed class Failure
+        {
+            public Failure(ObjectId id, string message) { Id = id; Message = message; }
+            public ObjectId Id { get; }
+            public string Message { get; }
+        }
+
+        public sealed class Result
+        {
+            public int SolidsCreated;
+            public int Approximated;
+            public int Skipped;
+            public List<Failure> Failures = new List<Failure>();
+        }
+
+        private const double PlaneFitToleranceFactor = 3.0;
+        private const double VolumeTolerance = 1e-3;
+
+        private struct P3
+        {
+            public double X, Y, Z;
+            public P3(double x, double y, double z) { X = x; Y = y; Z = z; }
+        }
+
+        private sealed class Loop
+        {
+            public ObjectId Id;
+            public Polyline Pl;
+            public P3[] Xy;
+            public double Area;
+            public double MinX, MinY, MaxX, MaxY;
+            public int Parent = -1;
+            public double ParentArea = double.MaxValue;
+            public int Depth;
+            public List<int> Children = new List<int>();
+        }
+
+        private sealed class SurfaceLookupException : InvalidOperationException
+        {
+            public SurfaceLookupException(string message, Exception inner)
+                : base(message, inner) { }
+        }
+
+        // ------------------------------------------------------------------
+        // Public entry points
+        // ------------------------------------------------------------------
+
+        public static bool HasNesting(
+            Database db, IList<ObjectId> boundaryIds, double oneMm)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                List<Loop> loops = BuildLoops(db, tr, boundaryIds, oneMm, null);
+                AssignNesting(loops, 0.1 * oneMm);
+                return loops.Any(l => l.Parent >= 0);
+            }
+        }
+
+        /// <param name="oneMm">One millimetre expressed in drawing units.</param>
+        public static Result Create(
+            Database db,
+            IList<ObjectId> boundaryIds,
+            ObjectId? surfaceId,
+            double? customElevation,
+            double thickness,
+            NestedMode mode,
+            double innerThickness,
+            double oneMm)
+        {
+            var result = new Result();
+            var erased = new HashSet<ObjectId>();
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                Func<double, double, double> elev;
+                if (customElevation.HasValue)
+                {
+                    double fixedZ = customElevation.Value;
+                    if (!IsFinite(fixedZ))
+                    {
+                        throw new InvalidOperationException("The custom elevation must be finite.");
+                    }
+
+                    elev = (x, y) => fixedZ;
+                }
+                else
+                {
+                    var surface = surfaceId.HasValue
+                        ? tr.GetObject(surfaceId.Value, OpenMode.ForRead) as TinSurface
+                        : null;
+                    if (surface == null)
+                    {
+                        throw new InvalidOperationException(
+                            "A TIN surface or a custom elevation is required.");
+                    }
+
+                    elev = (x, y) =>
+                    {
+                        double z;
+                        try
+                        {
+                            z = surface.FindElevationAtXY(x, y);
+                        }
+                        catch (Exception e)
+                        {
+                            throw new SurfaceLookupException(
+                                $"Boundary lies outside the TIN near X={x:F3}, Y={y:F3}.", e);
+                        }
+
+                        if (!IsFinite(z))
+                        {
+                            throw new SurfaceLookupException(
+                                $"The TIN returned an invalid elevation near X={x:F3}, Y={y:F3}.", null);
+                        }
+
+                        return z;
+                    };
+                }
+
+                List<Loop> loops = BuildLoops(db, tr, boundaryIds, oneMm, result.Failures);
+                AssignNesting(loops, 0.1 * oneMm);
+
+                var owner = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                for (int i = 0; i < loops.Count; i++)
+                {
+                    Loop node = loops[i];
+                    bool solidNode = mode == NestedMode.AnnularInner || node.Depth % 2 == 0;
+                    if (!solidNode)
+                    {
+                        continue;
+                    }
+
+                    if (mode == NestedMode.Skip && (node.Parent >= 0 || node.Children.Count > 0))
+                    {
+                        result.Skipped++;
+                        continue;
+                    }
+
+                    List<Loop> holes = node.Children.Select(c => loops[c]).ToList();
+                    double t = node.Depth % 2 == 0 ? thickness : innerThickness;
+                    Solid3d solid = null;
+                    try
+                    {
+                        solid = BuildSolid(node, holes, elev, t, oneMm, out bool approximated);
+                        solid.SetDatabaseDefaults(db);
+                        solid.LayerId = node.Pl.LayerId;
+                        owner.AppendEntity(solid);
+                        tr.AddNewlyCreatedDBObject(solid, true);
+
+                        result.SolidsCreated++;
+                        if (approximated)
+                        {
+                            result.Approximated++;
+                        }
+
+                        Erase(node.Pl, erased);
+                        if (mode != NestedMode.AnnularInner)
+                        {
+                            foreach (Loop hole in holes)
+                            {
+                                Erase(hole.Pl, erased);
+                            }
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        if (solid != null && solid.ObjectId.IsNull)
+                        {
+                            solid.Dispose();
+                        }
+
+                        result.Failures.Add(new Failure(node.Id, exception.Message));
+                        foreach (Loop hole in holes)
+                        {
+                            result.Failures.Add(new Failure(
+                                hole.Id,
+                                $"Its group failed at {node.Id.Handle}: {exception.Message}"));
+                        }
+                    }
+                }
+
+                result.Failures.RemoveAll(f => erased.Contains(f.Id));
+                tr.Commit();
+            }
+
+            return result;
+        }
+
+        private static void Erase(Polyline pl, HashSet<ObjectId> erased)
+        {
+            if (pl.IsErased)
+            {
+                return;
+            }
+
+            if (!pl.IsWriteEnabled)
+            {
+                pl.UpgradeOpen();
+            }
+
+            pl.Erase();
+            erased.Add(pl.ObjectId);
+        }
+
+        // ------------------------------------------------------------------
+        // Loop construction and nesting (pure 2D, no ACIS regions)
+        // ------------------------------------------------------------------
+
+        private static List<Loop> BuildLoops(
+            Database db, Transaction tr, IEnumerable<ObjectId> ids,
+            double oneMm, List<Failure> failures)
+        {
+            double weld = 0.1 * oneMm;
+            var loops = new List<Loop>();
+            foreach (ObjectId id in ids)
+            {
+                try
+                {
+                    var pl = tr.GetObject(id, OpenMode.ForRead) as Polyline;
+                    if (pl == null || !pl.Closed || pl.OwnerId != db.CurrentSpaceId ||
+                        Math.Abs(Math.Abs(pl.Normal.Z) - 1.0) > 1e-9)
+                    {
+                        throw new InvalidOperationException(
+                            "Boundary must be a closed horizontal polyline in the current space.");
+                    }
+
+                    P3[] xy = Discretize(pl, oneMm, weld);
+                    double area = Math.Abs(SignedArea(xy));
+                    if (xy.Length < 3 || area <= weld * weld)
+                    {
+                        throw new InvalidOperationException("Boundary has zero or invalid area.");
+                    }
+
+                    var loop = new Loop
+                    {
+                        Id = id,
+                        Pl = pl,
+                        Xy = xy,
+                        Area = area,
+                        MinX = xy.Min(v => v.X),
+                        MaxX = xy.Max(v => v.X),
+                        MinY = xy.Min(v => v.Y),
+                        MaxY = xy.Max(v => v.Y)
+                    };
+                    loops.Add(loop);
+                }
+                catch (Exception exception)
+                {
+                    failures?.Add(new Failure(id, exception.Message));
+                }
+            }
+
+            return loops;
+        }
+
+        private static P3[] Discretize(Polyline pl, double chordTol, double weld)
+        {
+            int n = pl.NumberOfVertices;
+            var pts = new List<P3>(n * 2);
+            for (int s = 0; s < n; s++)
+            {
+                Point3d a = pl.GetPoint3dAt(s);
+                Point3d b = pl.GetPoint3dAt((s + 1) % n);
+                pts.Add(new P3(a.X, a.Y, 0));
+                double bulge = pl.GetBulgeAt(s);
+                if (Math.Abs(bulge) <= 1e-12)
+                {
+                    continue;
+                }
+
+                double chord = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+                double radius = chord * (1 + bulge * bulge) / (4 * Math.Abs(bulge));
+                double sweep = 4.0 * Math.Atan(Math.Abs(bulge));
+                double maxAngle = Math.PI / 12.0;
+                if (radius > chordTol)
+                {
+                    maxAngle = Math.Min(maxAngle,
+                        2.0 * Math.Acos(Math.Max(-1.0, 1.0 - chordTol / radius)));
+                }
+
+                if (!IsFinite(maxAngle) || maxAngle <= 1e-6)
+                {
+                    throw new InvalidOperationException("An arc could not be discretized.");
+                }
+
+                int k = (int)Math.Ceiling(sweep / maxAngle);
+                if (k > 4000)
+                {
+                    throw new InvalidOperationException("An arc needs too many segments.");
+                }
+
+                for (int j = 1; j < k; j++)
+                {
+                    Point3d m = pl.GetPointAtParameter(s + j / (double)k);
+                    pts.Add(new P3(m.X, m.Y, 0));
+                }
+            }
+
+            return Dedupe(pts, weld);
+        }
+
+        private static P3[] Dedupe(List<P3> pts, double weld)
+        {
+            var result = new List<P3>(pts.Count);
+            foreach (P3 p in pts)
+            {
+                if (result.Count == 0 || Dist(result[result.Count - 1], p) > weld)
+                {
+                    result.Add(p);
+                }
+            }
+
+            while (result.Count > 1 && Dist(result[0], result[result.Count - 1]) <= weld)
+            {
+                result.RemoveAt(result.Count - 1);
+            }
+
+            return result.ToArray();
+        }
+
+        private static void AssignNesting(List<Loop> loops, double tol)
+        {
+            List<int> order = Enumerable.Range(0, loops.Count)
+                .OrderBy(i => loops[i].MinX).ToList();
+            for (int a = 0; a < order.Count; a++)
+            {
+                int ia = order[a];
+                for (int b = a + 1; b < order.Count; b++)
+                {
+                    int ib = order[b];
+                    if (loops[ib].MinX > loops[ia].MaxX + tol)
+                    {
+                        break;
+                    }
+
+                    TryNest(loops, ia, ib, tol);
+                    TryNest(loops, ib, ia, tol);
+                }
+            }
+
+            for (int i = 0; i < loops.Count; i++)
+            {
+                int depth = 0;
+                for (int p = loops[i].Parent; p >= 0; p = loops[p].Parent)
+                {
+                    depth++;
+                }
+
+                loops[i].Depth = depth;
+                if (loops[i].Parent >= 0)
+                {
+                    loops[loops[i].Parent].Children.Add(i);
+                }
+            }
+        }
+
+        private static void TryNest(List<Loop> loops, int parentIndex, int childIndex, double tol)
+        {
+            Loop p = loops[parentIndex];
+            Loop c = loops[childIndex];
+            if (p.Area <= c.Area + tol * tol || p.Area >= c.ParentArea ||
+                c.MinX < p.MinX - tol || c.MaxX > p.MaxX + tol ||
+                c.MinY < p.MinY - tol || c.MaxY > p.MaxY + tol)
+            {
+                return;
+            }
+
+            int stride = Math.Max(1, c.Xy.Length / 64);
+            bool anyInside = false;
+            for (int i = 0; i < c.Xy.Length; i += stride)
+            {
+                int cls = ClassifyPoint(p.Xy, c.Xy[i], tol);
+                if (cls < 0)
+                {
+                    return;
+                }
+
+                if (cls > 0)
+                {
+                    anyInside = true;
+                }
+            }
+
+            if (anyInside)
+            {
+                c.Parent = parentIndex;
+                c.ParentArea = p.Area;
+            }
+        }
+
+        /// <summary>-1 outside, 0 on boundary, 1 inside.</summary>
+        private static int ClassifyPoint(P3[] ring, P3 pt, double tol)
+        {
+            bool inside = false;
+            for (int i = 0, j = ring.Length - 1; i < ring.Length; j = i++)
+            {
+                if (DistanceToSegment(pt, ring[i], ring[j]) <= tol)
+                {
+                    return 0;
+                }
+
+                if ((ring[i].Y > pt.Y) != (ring[j].Y > pt.Y) &&
+                    pt.X < (ring[j].X - ring[i].X) * (pt.Y - ring[i].Y) /
+                           (ring[j].Y - ring[i].Y) + ring[i].X)
+                {
+                    inside = !inside;
+                }
+            }
+
+            return inside ? 1 : -1;
+        }
+
+        // ------------------------------------------------------------------
+        // Solid construction with fallback chain
+        // ------------------------------------------------------------------
+
+        private static Solid3d BuildSolid(
+            Loop outer, List<Loop> holes, Func<double, double, double> elev,
+            double thickness, double oneMm, out bool approximated)
+        {
+            approximated = false;
+            if (!IsFinite(thickness) || Math.Abs(thickness) <= 1e-9)
+            {
+                throw new InvalidOperationException("Thickness must be finite and non-zero.");
+            }
+
+            double vTol = Math.Max(oneMm, Math.Min(5 * oneMm, Math.Abs(thickness) / 2));
+            double maxStep = 2000 * oneMm;
+            double weld = 0.1 * oneMm;
+            string meshError = null;
+
+            foreach (double relax in new[] { 1.0, 4.0 })
+            {
+                try
+                {
+                    List<P3[]> rings = SampleGroup(
+                        outer, holes, elev, vTol * relax, maxStep * Math.Sqrt(relax), weld);
+                    return MeshSolid(rings, thickness, weld);
+                }
+                catch (SurfaceLookupException)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    meshError = exception.Message;
+                }
+            }
+
+            try
+            {
+                List<P3[]> rings = SampleGroup(
+                    outer, holes, elev, vTol * 10, maxStep * 2, weld);
+                Solid3d planar = PlanarSolid(rings, thickness, PlaneFitToleranceFactor * vTol);
+                approximated = true;
+                return planar;
+            }
+            catch (Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"Mesh solid failed ({meshError}); planar fallback failed ({exception.Message}).");
+            }
+        }
+
+        private static List<P3[]> SampleGroup(
+            Loop outer, List<Loop> holes, Func<double, double, double> elev,
+            double vTol, double maxStep, double weld)
+        {
+            var rings = new List<P3[]>();
+            P3[] o = SampleRing(outer.Xy, elev, vTol, maxStep, weld);
+            if (SignedArea(o) < 0)
+            {
+                Array.Reverse(o);
+            }
+
+            rings.Add(o);
+            foreach (Loop hole in holes)
+            {
+                P3[] r = SampleRing(hole.Xy, elev, vTol, maxStep, weld);
+                if (SignedArea(r) > 0)
+                {
+                    Array.Reverse(r);
+                }
+
+                rings.Add(r);
+            }
+
+            foreach (P3[] ring in rings)
+            {
+                if (HasSelfIntersection(ring, weld * weld))
+                {
+                    throw new InvalidOperationException("A sampled boundary self-intersects.");
+                }
+            }
+
+            return rings;
+        }
+
+        private static P3[] SampleRing(
+            P3[] xy, Func<double, double, double> elev, double vTol, double maxStep, double weld)
+        {
+            int n = xy.Length;
+            var zs = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                zs[i] = elev(xy[i].X, xy[i].Y);
+            }
+
+            var res = new List<P3>(n * 2);
+            int budget = 20000;
+            double minLen = Math.Max(4 * weld, vTol);
+            for (int i = 0; i < n; i++)
+            {
+                int j = (i + 1) % n;
+                P3 a = xy[i];
+                P3 b = xy[j];
+                double len = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+                int pieces = Math.Max(1, (int)Math.Ceiling(len / maxStep));
+                double px = a.X, py = a.Y, pz = zs[i];
+                res.Add(new P3(px, py, pz));
+                for (int k = 1; k <= pieces; k++)
+                {
+                    double qx, qy, qz;
+                    if (k == pieces)
+                    {
+                        qx = b.X; qy = b.Y; qz = zs[j];
+                    }
+                    else
+                    {
+                        double t = k / (double)pieces;
+                        qx = a.X + (b.X - a.X) * t;
+                        qy = a.Y + (b.Y - a.Y) * t;
+                        qz = elev(qx, qy);
+                    }
+
+                    Refine(elev, px, py, pz, qx, qy, qz, vTol, minLen, 14, res, ref budget);
+                    if (k < pieces)
+                    {
+                        res.Add(new P3(qx, qy, qz));
+                    }
+
+                    px = qx; py = qy; pz = qz;
+                }
+            }
+
+            var clean = new List<P3>(res.Count);
+            foreach (P3 p in res)
+            {
+                if (clean.Count == 0 || Dist(clean[clean.Count - 1], p) > weld)
+                {
+                    clean.Add(p);
+                }
+            }
+
+            while (clean.Count > 1 && Dist(clean[0], clean[clean.Count - 1]) <= weld)
+            {
+                clean.RemoveAt(clean.Count - 1);
+            }
+
+            if (clean.Count < 3)
+            {
+                throw new InvalidOperationException("A sampled boundary is degenerate.");
+            }
+
+            return clean.ToArray();
+        }
+
+        private static void Refine(
+            Func<double, double, double> elev,
+            double px, double py, double pz, double qx, double qy, double qz,
+            double vTol, double minLen, int depth, List<P3> res, ref int budget)
+        {
+            double dx = qx - px, dy = qy - py;
+            if (depth <= 0 || dx * dx + dy * dy < minLen * minLen)
+            {
+                return;
+            }
+
+            double mx = (px + qx) / 2.0, my = (py + qy) / 2.0;
+            double mz = elev(mx, my);
+            if (Math.Abs(mz - (pz + qz) / 2.0) <= vTol)
+            {
+                return;
+            }
+
+            if (--budget < 0)
+            {
+                throw new InvalidOperationException("Sampling budget exceeded.");
+            }
+
+            Refine(elev, px, py, pz, mx, my, mz, vTol, minLen, depth - 1, res, ref budget);
+            res.Add(new P3(mx, my, mz));
+            Refine(elev, mx, my, mz, qx, qy, qz, vTol, minLen, depth - 1, res, ref budget);
+        }
+
+        // ------------------------------------------------------------------
+        // Primary path: validated closed mesh -> solid
+        // ------------------------------------------------------------------
+
+        private static Solid3d MeshSolid(List<P3[]> rings, double thickness, double weld)
+        {
+            double eps = weld * weld;
+            P3[] outer = rings[0];
+            double ox = outer[0].X, oy = outer[0].Y, oz = outer.Min(v => v.Z);
+
+            var pts = new List<P3>();
+            var ringIds = new List<int[]>();
+            foreach (P3[] r in rings)
+            {
+                var ids = new int[r.Length];
+                for (int k = 0; k < r.Length; k++)
+                {
+                    ids[k] = pts.Count;
+                    pts.Add(new P3(r[k].X - ox, r[k].Y - oy, r[k].Z - oz));
+                }
+
+                ringIds.Add(ids);
+            }
+
+            P3[] p = pts.ToArray();
+            int n = p.Length;
+            List<int> polygon = MergeHoles(
+                p, ringIds[0].ToList(),
+                ringIds.Skip(1).Select(a => a.ToList()).ToList(), eps);
+            List<int[]> tris = Triangulate(p, polygon, eps);
+
+            double capArea = 0;
+            var faces = new List<int[]>();
+            foreach (int[] t in tris)
+            {
+                capArea += Cross2(p[t[0]], p[t[1]], p[t[2]]) / 2.0;
+                faces.Add(new[] { n + t[0], n + t[1], n + t[2] });
+                faces.Add(new[] { t[0], t[2], t[1] });
+            }
+
+            foreach (int[] ids in ringIds)
+            {
+                for (int k = 0; k < ids.Length; k++)
+                {
+                    int i = ids[k], j = ids[(k + 1) % ids.Length];
+                    faces.Add(new[] { i, j, n + j, n + i });
+                }
+            }
+
+            double lo = Math.Min(0, thickness), hi = Math.Max(0, thickness);
+            var vertices = new Point3dCollection();
+            foreach (P3 v in p)
+            {
+                vertices.Add(new Point3d(v.X, v.Y, v.Z + lo));
+            }
+
+            foreach (P3 v in p)
+            {
+                vertices.Add(new Point3d(v.X, v.Y, v.Z + hi));
+            }
+
+            CheckClosed(faces, 2 * n);
+            Point3d[] vertexArray = vertices.Cast<Point3d>().ToArray();
+            if (SignedVolume(vertexArray, faces) < 0)
+            {
+                foreach (int[] f in faces)
+                {
+                    Array.Reverse(f);
+                }
+            }
+
+            var faceCollection = new Int32Collection();
+            foreach (int[] f in faces)
+            {
+                faceCollection.Add(f.Length);
+                foreach (int index in f)
+                {
+                    faceCollection.Add(index);
+                }
+            }
+
+            using (var mesh = new SubDMesh())
+            {
+                mesh.SetSubDMesh(vertices, faceCollection, 0);
+                Solid3d solid;
+                try
+                {
+                    solid = mesh.ConvertToSolid(false, true);
+                }
+                catch (Exception)
+                {
+                    solid = mesh.ConvertToSolid(false, false);
+                }
+
+                if (solid == null)
+                {
+                    throw new InvalidOperationException("The mesh did not convert to a solid.");
+                }
+
+                try
+                {
+                    CheckVolume(solid, capArea * Math.Abs(thickness));
+                    solid.TransformBy(Matrix3d.Displacement(new Vector3d(ox, oy, oz)));
+                    return solid;
+                }
+                catch
+                {
+                    solid.Dispose();
+                    throw;
+                }
+            }
+        }
+
+        private static void CheckClosed(List<int[]> faces, int vertexCount)
+        {
+            var edges = new Dictionary<long, int>();
+            foreach (int[] f in faces)
+            {
+                for (int k = 0; k < f.Length; k++)
+                {
+                    long key = (long)f[k] * vertexCount + f[(k + 1) % f.Length];
+                    if (edges.ContainsKey(key))
+                    {
+                        throw new InvalidOperationException("Mesh has a duplicated directed edge.");
+                    }
+
+                    edges[key] = 1;
+                }
+            }
+
+            foreach (long key in edges.Keys)
+            {
+                long a = key / vertexCount, b = key % vertexCount;
+                if (!edges.ContainsKey(b * vertexCount + a))
+                {
+                    throw new InvalidOperationException("Mesh is not watertight.");
+                }
+            }
+        }
+
+        private static double SignedVolume(Point3d[] v, List<int[]> faces)
+        {
+            double volume = 0;
+            foreach (int[] f in faces)
+            {
+                for (int k = 1; k + 1 < f.Length; k++)
+                {
+                    Vector3d a = v[f[0]].GetAsVector();
+                    Vector3d b = v[f[k]].GetAsVector();
+                    Vector3d c = v[f[k + 1]].GetAsVector();
+                    volume += a.DotProduct(b.CrossProduct(c)) / 6.0;
+                }
+            }
+
+            return volume;
+        }
+
+        private static void CheckVolume(Solid3d solid, double expected)
+        {
+            double volume = Math.Abs(solid.MassProperties.Volume);
+            if (!IsFinite(volume) || expected <= 0 ||
+                Math.Abs(volume - expected) > expected * VolumeTolerance)
+            {
+                throw new InvalidOperationException(
+                    $"Solid volume {volume:G6} does not match the expected {expected:G6}.");
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Last resort: best-fit sloped plane, extruded vertically
+        // ------------------------------------------------------------------
+
+        private static Solid3d PlanarSolid(List<P3[]> rings, double thickness, double maxDeviation)
+        {
+            P3[] outer = rings[0];
+            double mx = outer.Average(v => v.X);
+            double my = outer.Average(v => v.Y);
+            double mz = outer.Average(v => v.Z);
+            double sxx = 0, sxy = 0, syy = 0, sxz = 0, syz = 0;
+            foreach (P3 v in outer)
+            {
+                double dx = v.X - mx, dy = v.Y - my, dz = v.Z - mz;
+                sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
+                sxz += dx * dz; syz += dy * dz;
+            }
+
+            double det = sxx * syy - sxy * sxy;
+            double a = 0, b = 0;
+            if (Math.Abs(det) > 1e-12 * Math.Max(1.0, sxx * syy))
+            {
+                a = (sxz * syy - syz * sxy) / det;
+                b = (syz * sxx - sxz * sxy) / det;
+            }
+
+            Func<P3, double> plane = v => (a * (v.X - mx) + b * (v.Y - my));
+            double worst = outer.Max(v => Math.Abs(v.Z - mz - plane(v)));
+            if (worst > maxDeviation)
+            {
+                throw new InvalidOperationException(
+                    $"Surface deviates {worst:G4} from a plane (limit {maxDeviation:G4}).");
+            }
+
+            double ox = outer[0].X, oy = outer[0].Y;
+            Region region = null;
+            try
+            {
+                for (int r = 0; r < rings.Count; r++)
+                {
+                    Region ringRegion = LiftedRegion(rings[r], ox, oy, mx, my, a, b);
+                    if (region == null)
+                    {
+                        region = ringRegion;
+                    }
+                    else
+                    {
+                        using (ringRegion)
+                        {
+                            region.BooleanOperation(BooleanOperationType.BoolSubtract, ringRegion);
+                        }
+                    }
+                }
+
+                double area = Math.Abs(SignedArea(rings[0]));
+                for (int r = 1; r < rings.Count; r++)
+                {
+                    area -= Math.Abs(SignedArea(rings[r]));
+                }
+
+                var solid = new Solid3d();
+                try
+                {
+                    var options = new SweepOptions();
+                    solid.CreateExtrudedSolid(region, new Vector3d(0, 0, thickness), options);
+                    CheckVolume(solid, area * Math.Abs(thickness));
+                    solid.TransformBy(Matrix3d.Displacement(new Vector3d(ox, oy, mz)));
+                    return solid;
+                }
+                catch
+                {
+                    solid.Dispose();
+                    throw;
+                }
+            }
+            finally
+            {
+                region?.Dispose();
+            }
+        }
+
+        private static Region LiftedRegion(
+            P3[] ring, double ox, double oy, double mx, double my, double a, double b)
+        {
+            var pts = new Point3d[ring.Length];
+            for (int i = 0; i < ring.Length; i++)
+            {
+                double z = a * (ring[i].X - mx) + b * (ring[i].Y - my);
+                pts[i] = new Point3d(ring[i].X - ox, ring[i].Y - oy, z);
+            }
+
+            var curves = new DBObjectCollection();
+            try
+            {
+                for (int i = 0; i < pts.Length; i++)
+                {
+                    curves.Add(new Line(pts[i], pts[(i + 1) % pts.Length]));
+                }
+
+                DBObjectCollection created = Region.CreateFromCurves(curves);
+                if (created.Count != 1 || !(created[0] is Region region))
+                {
+                    foreach (DBObject item in created)
+                    {
+                        item.Dispose();
+                    }
+
+                    throw new InvalidOperationException("A boundary did not form one planar region.");
+                }
+
+                return region;
+            }
+            finally
+            {
+                foreach (DBObject item in curves)
+                {
+                    item.Dispose();
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Triangulation: hole bridging + shortest-diagonal ear clipping
+        // ------------------------------------------------------------------
+
+        private static List<int> MergeHoles(
+            P3[] p, List<int> outer, List<List<int>> holes, double eps)
+        {
+            List<int> poly = outer;
+            List<List<int>> pending = holes
+                .OrderByDescending(h => h.Max(i => p[i].X)).ToList();
+            while (pending.Count > 0)
+            {
+                List<int> hole = pending[0];
+                pending.RemoveAt(0);
+
+                int hi = 0;
+                for (int k = 1; k < hole.Count; k++)
+                {
+                    if (p[hole[k]].X > p[hole[hi]].X ||
+                        (p[hole[k]].X == p[hole[hi]].X && p[hole[k]].Y < p[hole[hi]].Y))
+                    {
+                        hi = k;
+                    }
+                }
+
+                P3 target = p[hole[hi]];
+                int pos = -1;
+                foreach (int candidate in Enumerable.Range(0, poly.Count)
+                             .OrderBy(i => Dist2(p[poly[i]], target)))
+                {
+                    if (BridgeVisible(p, poly, pending, hole, candidate, hi, eps))
+                    {
+                        pos = candidate;
+                        break;
+                    }
+                }
+
+                if (pos < 0)
+                {
+                    throw new InvalidOperationException(
+                        "Could not connect a nested boundary to its outline.");
+                }
+
+                var merged = new List<int>(poly.Count + hole.Count + 2);
+                for (int k = 0; k <= pos; k++)
+                {
+                    merged.Add(poly[k]);
+                }
+
+                for (int k = 0; k <= hole.Count; k++)
+                {
+                    merged.Add(hole[(hi + k) % hole.Count]);
+                }
+
+                for (int k = pos; k < poly.Count; k++)
+                {
+                    merged.Add(poly[k]);
+                }
+
+                poly = merged;
+            }
+
+            return poly;
+        }
+
+        private static bool BridgeVisible(
+            P3[] p, List<int> poly, List<List<int>> pending, List<int> hole,
+            int polyPos, int holePos, double eps)
+        {
+            int ida = poly[polyPos], idb = hole[holePos];
+            P3 a = p[ida], b = p[idb];
+
+            bool Blocked(List<int> ring)
+            {
+                for (int k = 0; k < ring.Count; k++)
+                {
+                    int u = ring[k], v = ring[(k + 1) % ring.Count];
+                    if (u == ida || u == idb || v == ida || v == idb)
+                    {
+                        continue;
+                    }
+
+                    if (SegmentsIntersect(a, b, p[u], p[v], eps))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (Blocked(poly) || Blocked(hole) || pending.Any(Blocked))
+            {
+                return false;
+            }
+
+            var mid = new P3((a.X + b.X) / 2.0, (a.Y + b.Y) / 2.0, 0);
+            return PointInRing(p, poly, mid) && !PointInRing(p, hole, mid);
+        }
+
+        private static List<int[]> Triangulate(P3[] p, List<int> poly, double eps)
+        {
+            int n = poly.Count;
+            var prev = new int[n];
+            var next = new int[n];
+            var alive = new bool[n];
+            var ear = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                prev[i] = (i + n - 1) % n;
+                next[i] = (i + 1) % n;
+                alive[i] = true;
+            }
+
+            bool IsEar(int i)
+            {
+                int ia = poly[prev[i]], ib = poly[i], ic = poly[next[i]];
+                P3 a = p[ia], b = p[ib], c = p[ic];
+                if (Cross2(a, b, c) <= eps)
+                {
+                    return false;
+                }
+
+                double minX = Math.Min(a.X, Math.Min(b.X, c.X));
+                double maxX = Math.Max(a.X, Math.Max(b.X, c.X));
+                double minY = Math.Min(a.Y, Math.Min(b.Y, c.Y));
+                double maxY = Math.Max(a.Y, Math.Max(b.Y, c.Y));
+                for (int j = 0; j < n; j++)
+                {
+                    if (!alive[j])
+                    {
+                        continue;
+                    }
+
+                    int id = poly[j];
+                    if (id == ia || id == ib || id == ic)
+                    {
+                        continue;
+                    }
+
+                    P3 q = p[id];
+                    if (q.X < minX || q.X > maxX || q.Y < minY || q.Y > maxY)
+                    {
+                        continue;
+                    }
+
+                    if (Cross2(a, b, q) >= -eps && Cross2(b, c, q) >= -eps &&
+                        Cross2(c, a, q) >= -eps)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                ear[i] = IsEar(i);
+            }
+
+            var tris = new List<int[]>(n);
+            int remaining = n;
+            bool justRecomputed = true;
+            while (remaining > 3)
+            {
+                int best = -1;
+                double bestLength = double.MaxValue;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!alive[i] || !ear[i])
+                    {
+                        continue;
+                    }
+
+                    double length = Dist2(p[poly[prev[i]]], p[poly[next[i]]]);
+                    if (length < bestLength)
+                    {
+                        bestLength = length;
+                        best = i;
+                    }
+                }
+
+                if (best < 0)
+                {
+                    if (justRecomputed)
+                    {
+                        throw new InvalidOperationException(
+                            "Could not triangulate the sampled marking boundary.");
+                    }
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (alive[i])
+                        {
+                            ear[i] = IsEar(i);
+                        }
+                    }
+
+                    justRecomputed = true;
+                    continue;
+                }
+
+                justRecomputed = false;
+                int pv = prev[best], nx = next[best];
+                tris.Add(new[] { poly[pv], poly[best], poly[nx] });
+                alive[best] = false;
+                remaining--;
+                next[pv] = nx;
+                prev[nx] = pv;
+                ear[pv] = IsEar(pv);
+                ear[nx] = IsEar(nx);
+            }
+
+            int first = Array.FindIndex(alive, x => x);
+            int s = first, t = next[first], u = next[t];
+            if (Cross2(p[poly[s]], p[poly[t]], p[poly[u]]) <= eps)
+            {
+                throw new InvalidOperationException("The final triangle is degenerate.");
+            }
+
+            tris.Add(new[] { poly[s], poly[t], poly[u] });
+            return tris;
+        }
+
+        // ------------------------------------------------------------------
+        // Small geometry helpers
+        // ------------------------------------------------------------------
+
+        private static double Cross2(P3 a, P3 b, P3 c)
+        {
+            return (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+        }
+
+        private static double SignedArea(P3[] ring)
+        {
+            double area = 0;
+            for (int i = 0; i < ring.Length; i++)
+            {
+                P3 a = ring[i], b = ring[(i + 1) % ring.Length];
+                area += a.X * b.Y - b.X * a.Y;
+            }
+
+            return area / 2.0;
+        }
+
+        private static double Dist(P3 a, P3 b)
+        {
+            return Math.Sqrt(Dist2(a, b));
+        }
+
+        private static double Dist2(P3 a, P3 b)
+        {
+            double dx = a.X - b.X, dy = a.Y - b.Y;
+            return dx * dx + dy * dy;
+        }
+
+        private static double DistanceToSegment(P3 pt, P3 a, P3 b)
+        {
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double lengthSquared = dx * dx + dy * dy;
+            if (lengthSquared <= 0)
+            {
+                return Dist(pt, a);
+            }
+
+            double t = Math.Max(0, Math.Min(1,
+                ((pt.X - a.X) * dx + (pt.Y - a.Y) * dy) / lengthSquared));
+            double cx = a.X + t * dx, cy = a.Y + t * dy;
+            return Math.Sqrt((pt.X - cx) * (pt.X - cx) + (pt.Y - cy) * (pt.Y - cy));
+        }
+
+        private static int Orient(P3 a, P3 b, P3 c, double eps)
+        {
+            double v = Cross2(a, b, c);
+            return v > eps ? 1 : (v < -eps ? -1 : 0);
+        }
+
+        private static bool OnSegment(P3 a, P3 b, P3 c)
+        {
+            return c.X >= Math.Min(a.X, b.X) && c.X <= Math.Max(a.X, b.X) &&
+                   c.Y >= Math.Min(a.Y, b.Y) && c.Y <= Math.Max(a.Y, b.Y);
+        }
+
+        /// <summary>Closed-segment intersection, touching and collinear overlap included.</summary>
+        private static bool SegmentsIntersect(P3 a, P3 b, P3 c, P3 d, double eps)
+        {
+            int o1 = Orient(a, b, c, eps), o2 = Orient(a, b, d, eps);
+            int o3 = Orient(c, d, a, eps), o4 = Orient(c, d, b, eps);
+            if (o1 != o2 && o3 != o4)
+            {
+                return true;
+            }
+
+            return (o1 == 0 && OnSegment(a, b, c)) || (o2 == 0 && OnSegment(a, b, d)) ||
+                   (o3 == 0 && OnSegment(c, d, a)) || (o4 == 0 && OnSegment(c, d, b));
+        }
+
+        private static bool PointInRing(P3[] p, List<int> ring, P3 pt)
+        {
+            bool inside = false;
+            for (int i = 0, j = ring.Count - 1; i < ring.Count; j = i++)
+            {
+                P3 a = p[ring[i]], b = p[ring[j]];
+                if ((a.Y > pt.Y) != (b.Y > pt.Y) &&
+                    pt.X < (b.X - a.X) * (pt.Y - a.Y) / (b.Y - a.Y) + a.X)
+                {
+                    inside = !inside;
+                }
+            }
+
+            return inside;
+        }
+
+        private static bool HasSelfIntersection(P3[] ring, double eps)
+        {
+            int n = ring.Length;
+            if (n > 4000)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                P3 a = ring[i], b = ring[(i + 1) % n];
+                double minX = Math.Min(a.X, b.X), maxX = Math.Max(a.X, b.X);
+                double minY = Math.Min(a.Y, b.Y), maxY = Math.Max(a.Y, b.Y);
+                for (int j = i + 2; j < n; j++)
+                {
+                    if (i == 0 && j == n - 1)
+                    {
+                        continue;
+                    }
+
+                    P3 c = ring[j], d = ring[(j + 1) % n];
+                    if (Math.Max(c.X, d.X) < minX || Math.Min(c.X, d.X) > maxX ||
+                        Math.Max(c.Y, d.Y) < minY || Math.Min(c.Y, d.Y) > maxY)
+                    {
+                        continue;
+                    }
+
+                    if (SegmentsIntersect(a, b, c, d, eps))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsFinite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+    }
+}

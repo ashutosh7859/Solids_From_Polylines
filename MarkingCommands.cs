@@ -1195,7 +1195,10 @@ namespace SolidsFromPolylines
 
             string nestedMode = "Annular";
             double innerHeight = 0;
-            if (HasNestedBoundaryGroups(document.Database, selectedIds))
+            double oneMm =
+                1.0 / GetMillimetersPerDrawingUnit(document.Database);
+            if (MarkingSolidEngine.HasNesting(
+                    document.Database, selectedIds, oneMm))
             {
                 var nestedOptions = new PromptKeywordOptions(
                     "\nNested boundaries [Annular/AnnularInner/Skip] <Annular>: ")
@@ -1242,7 +1245,6 @@ namespace SolidsFromPolylines
             // after a modal form closes can destabilize the AutoCAD command loop.
             SurfaceChoice chosenSurface;
             double? customElevation;
-            double elevationTolerance = 5.0 / GetMillimetersPerDrawingUnit(document.Database);
             using (var surfaceDialog = new SurfaceSelectionDialog(
                 GetSurfaces(document.Database)))
             {
@@ -1272,35 +1274,29 @@ namespace SolidsFromPolylines
             ObjectId? surfaceId = chosenSurface?.ObjectId;
             string elevationSource = customElevation.HasValue
                 ? $"Custom elevation: {customElevation.Value}."
-                : $"Surface: {chosenSurface!.Name}; automatic boundary sampling target: " +
-                    $"{elevationTolerance:G4} drawing units.";
+                : $"Surface: {chosenSurface!.Name}; elevations are sampled adaptively.";
 
             try
             {
-                SolidCreationResult creationResult = CreateSolidsForBoundaries(
-                    document.Database,
-                    selectedIds,
-                    surfaceId,
-                    customElevation,
-                    heightResult.Value,
-                    nestedMode,
-                    innerHeight,
-                    elevationTolerance);
-                foreach (BoundaryFailure failure in creationResult.Failures)
+                var mode = (MarkingSolidEngine.NestedMode)Enum.Parse(
+                    typeof(MarkingSolidEngine.NestedMode), nestedMode);
+                MarkingSolidEngine.Result result = MarkingSolidEngine.Create(
+                    document.Database, selectedIds, surfaceId, customElevation,
+                    heightResult.Value, mode, innerHeight, oneMm);
+                foreach (MarkingSolidEngine.Failure failure in result.Failures)
                 {
                     MarkPolylineAsFailed(
-                        document.Database, failure.BoundaryId, editor);
+                        document.Database, failure.Id, editor);
                     editor.WriteMessage(
-                        $"\nBoundary {failure.BoundaryId.Handle} failed and was " +
-                        $"retained: {failure.Message}");
+                        $"\nBoundary {failure.Id.Handle} retained: {failure.Message}");
                 }
 
                 editor.WriteMessage(
-                    $"\nCreated {creationResult.SolidsCreated} solid(s); " +
-                    $"{boundarySelection.Failures.Count + creationResult.Failures.Count} " +
-                    "boundary/boundary group(s) were skipped or failed. " +
-                    $"{elevationSource} " +
-                    "Boundaries were erased only for successful solid groups.");
+                    $"\nCreated {result.SolidsCreated} solid(s) " +
+                    $"({result.Approximated} via planar fit); " +
+                    $"{result.Failures.Count + boundarySelection.Failures.Count} " +
+                    $"failed or skipped, {result.Skipped} nested skipped. " +
+                    $"{elevationSource}");
             }
 
             catch (System.Exception exception)
@@ -1843,34 +1839,6 @@ namespace SolidsFromPolylines
         {
             double alignment = Math.Abs(normal.DotProduct(Vector3d.ZAxis));
             return Math.Abs(alignment - 1.0) <= GeometryTolerance;
-        }
-
-        private static double GetSolidOutlineTolerance(
-            Database database,
-            List<Polyline> boundaries)
-        {
-            double scale = 1.0;
-            foreach (Polyline boundary in boundaries)
-            {
-                try
-                {
-                    Extents3d extents = boundary.GeometricExtents;
-                    scale = Math.Max(scale, Math.Max(
-                        extents.MaxPoint.X - extents.MinPoint.X,
-                        extents.MaxPoint.Y - extents.MinPoint.Y));
-                }
-                catch
-                {
-                    // The boundary-specific validation reports the geometry error.
-                }
-            }
-
-            double millimetersPerDrawingUnit =
-                GetMillimetersPerDrawingUnit(database);
-            double oneMillimeter = 1.0 / millimetersPerDrawingUnit;
-            return Math.Max(
-                GeometryTolerance * 100.0,
-                Math.Max(oneMillimeter, scale * 1e-9));
         }
 
         private static double GetMillimetersPerDrawingUnit(Database database)
@@ -3655,331 +3623,6 @@ namespace SolidsFromPolylines
             }
         }
 
-        private static SolidCreationResult CreateSolidsForBoundaries(
-            Database database,
-            List<ObjectId> boundaryIds,
-            ObjectId? surfaceId,
-            double? customElevation,
-            double height,
-            string nestedMode,
-            double innerHeight,
-            double elevationTolerance)
-        {
-            using (Transaction transaction =
-                   database.TransactionManager.StartTransaction())
-            {
-                var boundaries = new List<Polyline>(boundaryIds.Count);
-                foreach (ObjectId id in boundaryIds)
-                {
-                    var boundary = transaction.GetObject(
-                        id, OpenMode.ForRead) as Polyline;
-                    if (boundary == null)
-                    {
-                        throw new InvalidOperationException(
-                            "The selection contains a non-polyline object.");
-                    }
-
-                    if (boundary.OwnerId != database.CurrentSpaceId ||
-                        !boundary.Closed ||
-                        !IsHorizontalNormal(boundary.Normal))
-                    {
-                        throw new InvalidOperationException(
-                            "Every selected boundary must be closed, horizontal, " +
-                            "and belong to the current space.");
-                    }
-
-                    boundaries.Add(boundary);
-                }
-
-                TinSurface surface = null;
-                if (customElevation.HasValue)
-                {
-                    if (!IsFinite(customElevation.Value))
-                    {
-                        throw new InvalidOperationException(
-                            "The custom elevation must be finite.");
-                    }
-                }
-                else
-                {
-                    if (!surfaceId.HasValue)
-                    {
-                        throw new InvalidOperationException(
-                            "A surface or custom elevation must be selected.");
-                    }
-
-                    surface = transaction.GetObject(
-                        surfaceId.Value, OpenMode.ForRead) as TinSurface;
-                    if (surface == null)
-                    {
-                        throw new InvalidOperationException(
-                            "The selected object is no longer a Civil 3D TIN surface.");
-                    }
-                }
-
-                Vector3d coordinateOffset =
-                    GetBoundaryCoordinateOffset(boundaries);
-                double outlineTolerance = GetSolidOutlineTolerance(database, boundaries);
-                var boundaryRegions = new List<BoundaryRegion>();
-                var failures = new List<BoundaryFailure>();
-                try
-                {
-                    foreach (Polyline boundary in boundaries)
-                    {
-                        Region region = null;
-                        try
-                        {
-                            using (var localBoundary = (Polyline)boundary.Clone())
-                            {
-                                localBoundary.TransformBy(
-                                    Matrix3d.Displacement(-coordinateOffset));
-                                var curves = new DBObjectCollection { localBoundary };
-                                DBObjectCollection regions =
-                                    Region.CreateFromCurves(curves);
-                                if (regions.Count != 1 ||
-                                    !(regions[0] is Region createdRegion))
-                                {
-                                    DisposeAll(regions);
-                                    throw new InvalidOperationException(
-                                        "A selected boundary did not produce exactly one planar region.");
-                                }
-
-                                region = createdRegion;
-                            }
-
-                            Vector3d localDisplacement = -coordinateOffset;
-                            boundaryRegions.Add(new BoundaryRegion(
-                                boundary,
-                                region,
-                                GetRegionArea(
-                                    region, boundary.Elevation - coordinateOffset.Z),
-                                TranslateExtents(
-                                    boundary.GeometricExtents, localDisplacement),
-                                boundary.Elevation - coordinateOffset.Z));
-                            region = null;
-                        }
-                        catch (System.Exception exception)
-                        {
-                            region?.Dispose();
-                            failures.Add(new BoundaryFailure(
-                                boundary.ObjectId,
-                                $"Could not create its planar region: {exception.Message}. " +
-                                DescribeBoundary(boundary)));
-                        }
-                    }
-
-                    AssignContainingRegions(boundaryRegions);
-                    int solidsCreated = 0;
-                    var erasedBoundaryIds = new HashSet<ObjectId>();
-                    var nestedGroupRoots = new HashSet<int>();
-                    if (nestedMode == "Skip")
-                    {
-                        foreach (BoundaryRegion boundary in boundaryRegions)
-                        {
-                            if (boundary.ParentIndex >= 0)
-                            {
-                                int rootIndex = boundary.Index;
-                                while (boundaryRegions[rootIndex].ParentIndex >= 0)
-                                {
-                                    rootIndex = boundaryRegions[rootIndex].ParentIndex;
-                                }
-
-                                nestedGroupRoots.Add(rootIndex);
-                            }
-                        }
-                    }
-
-                    foreach (BoundaryRegion boundaryRegion in boundaryRegions)
-                    {
-                        int rootIndex = boundaryRegion.Index;
-                        while (boundaryRegions[rootIndex].ParentIndex >= 0)
-                        {
-                            rootIndex = boundaryRegions[rootIndex].ParentIndex;
-                        }
-
-                        if (nestedGroupRoots.Contains(rootIndex))
-                        {
-                            continue;
-                        }
-
-                        if (boundaryRegion.Depth % 2 != 0)
-                        {
-                            continue;
-                        }
-
-                        List<BoundaryRegion> holes = boundaryRegions.FindAll(
-                            candidate => candidate.ParentIndex == boundaryRegion.Index);
-                        List<Solid3d> solids = null;
-                        try
-                        {
-                            solids = CreateBoundaryExtrusion(
-                                boundaryRegion,
-                                holes,
-                                surface,
-                                customElevation,
-                                height,
-                                coordinateOffset,
-                                outlineTolerance,
-                                elevationTolerance);
-
-                            AppendSolidGroup(database, boundaryRegion.Boundary.Layer, solids);
-                            solidsCreated += solids.Count;
-                            DisposeSolids(solids);
-                            solids = null;
-                            erasedBoundaryIds.Add(boundaryRegion.Boundary.ObjectId);
-                            if (nestedMode != "AnnularInner")
-                            {
-                                foreach (BoundaryRegion hole in holes)
-                                {
-                                    erasedBoundaryIds.Add(hole.Boundary.ObjectId);
-                                }
-                            }
-                            else
-                            {
-                                foreach (BoundaryRegion hole in holes)
-                                {
-                                    List<Solid3d> innerSolids = null;
-                                    try
-                                    {
-                                        innerSolids = CreateBoundaryExtrusion(
-                                            hole,
-                                            new List<BoundaryRegion>(),
-                                            surface,
-                                            customElevation,
-                                            innerHeight,
-                                            coordinateOffset,
-                                            outlineTolerance,
-                                            elevationTolerance);
-                                        AppendSolidGroup(database, hole.Boundary.Layer, innerSolids);
-                                        solidsCreated += innerSolids.Count;
-                                        DisposeSolids(innerSolids);
-                                        innerSolids = null;
-                                        erasedBoundaryIds.Add(hole.Boundary.ObjectId);
-                                    }
-                                    catch (System.Exception innerException)
-                                    {
-                                        DisposeSolids(innerSolids);
-                                        failures.Add(new BoundaryFailure(
-                                            hole.Boundary.ObjectId,
-                                            $"The annular solid was created, but " +
-                                            $"the inner solid failed: {innerException.Message}"));
-                                    }
-                                }
-                            }
-                        }
-                        catch (System.Exception exception)
-                        {
-                            DisposeSolids(solids);
-                            failures.Add(new BoundaryFailure(
-                                boundaryRegion.Boundary.ObjectId,
-                                exception.Message));
-                            foreach (BoundaryRegion hole in holes)
-                            {
-                                failures.Add(new BoundaryFailure(
-                                    hole.Boundary.ObjectId,
-                                    $"Its boundary group failed at " +
-                                    $"{boundaryRegion.Boundary.Handle}: {exception.Message}"));
-                            }
-
-                            continue;
-                        }
-                    }
-
-                    foreach (Polyline boundary in boundaries)
-                    {
-                        if (!erasedBoundaryIds.Contains(boundary.ObjectId))
-                        {
-                            continue;
-                        }
-
-                        boundary.UpgradeOpen();
-                        boundary.Erase();
-                    }
-
-                    transaction.Commit();
-                    return new SolidCreationResult(solidsCreated, failures);
-                }
-                finally
-                {
-                    foreach (BoundaryRegion boundaryRegion in boundaryRegions)
-                    {
-                        boundaryRegion.Region.Dispose();
-                    }
-                }
-            }
-        }
-
-        private static bool HasNestedBoundaryGroups(
-            Database database,
-            List<ObjectId> boundaryIds)
-        {
-            using (Transaction transaction =
-                   database.TransactionManager.StartTransaction())
-            {
-                var boundaries = new List<Polyline>();
-                foreach (ObjectId id in boundaryIds)
-                {
-                    if (transaction.GetObject(id, OpenMode.ForRead) is Polyline boundary &&
-                        boundary.Closed &&
-                        IsHorizontalNormal(boundary.Normal))
-                    {
-                        boundaries.Add(boundary);
-                    }
-                }
-
-                Vector3d coordinateOffset = GetBoundaryCoordinateOffset(boundaries);
-                var regions = new List<BoundaryRegion>();
-                try
-                {
-                    foreach (Polyline boundary in boundaries)
-                    {
-                        Region unownedRegion = null;
-                        try
-                        {
-                            using (var localBoundary = (Polyline)boundary.Clone())
-                            {
-                                localBoundary.TransformBy(
-                                    Matrix3d.Displacement(-coordinateOffset));
-                                var curves = new DBObjectCollection { localBoundary };
-                                DBObjectCollection created = Region.CreateFromCurves(curves);
-                                if (created.Count != 1 || created[0] is not Region region)
-                                {
-                                    DisposeAll(created);
-                                    continue;
-                                }
-
-                                unownedRegion = region;
-                                regions.Add(new BoundaryRegion(
-                                    boundary,
-                                    region,
-                                    GetRegionArea(region,
-                                        boundary.Elevation - coordinateOffset.Z),
-                                    TranslateExtents(boundary.GeometricExtents,
-                                        -coordinateOffset),
-                                    boundary.Elevation - coordinateOffset.Z));
-                                unownedRegion = null;
-                            }
-                        }
-                        catch
-                        {
-                            unownedRegion?.Dispose();
-                            // Invalid boundaries are reported by the solid creation pass.
-                        }
-                    }
-
-                    AssignContainingRegions(regions);
-                    return regions.Exists(region => region.ParentIndex >= 0);
-                }
-                finally
-                {
-                    foreach (BoundaryRegion region in regions)
-                    {
-                        region.Region.Dispose();
-                    }
-                }
-            }
-        }
-
         private static Polyline CircleToPolyline(Circle circle, double width)
         {
             if (Math.Abs(Math.Abs(circle.Normal.DotProduct(Vector3d.ZAxis)) - 1.0) >
@@ -4115,196 +3758,6 @@ namespace SolidsFromPolylines
             return point.DistanceTo(start + (segment * parameter));
         }
 
-        private static List<Solid3d> CreateBoundaryExtrusion(
-            BoundaryRegion boundaryRegion,
-            List<BoundaryRegion> holes,
-            TinSurface surface,
-            double? customElevation,
-            double height,
-            Vector3d coordinateOffset,
-            double outlineTolerance,
-            double elevationTolerance)
-        {
-            if (!customElevation.HasValue)
-            {
-                if (surface == null)
-                {
-                    throw new InvalidOperationException("No TIN surface selected.");
-                }
-
-                try
-                {
-                    return new List<Solid3d> { AdaptiveSurfaceSolidBuilder.Create(
-                        boundaryRegion.Boundary, holes.ConvertAll(hole => hole.Boundary),
-                        surface, height, outlineTolerance, elevationTolerance) };
-                }
-                catch (System.Exception sampledError)
-                {
-                    try
-                    {
-                        return ExtractBoundedSurface(surface, boundaryRegion, holes,
-                            height, outlineTolerance);
-                    }
-                    catch (System.Exception nativeError)
-                    {
-                        throw new InvalidOperationException(
-                            $"Sampled solid: {sampledError.Message}; " +
-                            $"bounded TIN extraction: {nativeError.Message}", nativeError);
-                    }
-                }
-            }
-
-            using (var region = (Region)boundaryRegion.Region.Clone())
-            {
-                foreach (BoundaryRegion hole in holes)
-                {
-                    using (var holeRegion = (Region)hole.Region.Clone())
-                    {
-                        try
-                        {
-                            region.BooleanOperation(
-                                BooleanOperationType.BoolSubtract, holeRegion);
-                        }
-                        catch (System.Exception exception)
-                        {
-                            throw new InvalidOperationException(
-                                $"Could not subtract hole boundary " +
-                                $"{hole.Boundary.Handle} from its planar outline: " +
-                                exception.Message, exception);
-                        }
-                    }
-                }
-
-                if (region.IsNull)
-                {
-                    throw new InvalidOperationException(
-                        "The marking region is empty after applying its holes.");
-                }
-
-                return new List<Solid3d> { CreatePlanarSolid(
-                        region,
-                        boundaryRegion.Elevation,
-                        customElevation.Value,
-                        height,
-                        coordinateOffset) };
-            }
-        }
-
-        private static void AppendSolidGroup(Database database, string layer, List<Solid3d> solids)
-        {
-            // Native extraction can return several bodies. Publish all or none.
-            using (var group = database.TransactionManager.StartTransaction())
-            {
-                var owner = (BlockTableRecord)group.GetObject(database.CurrentSpaceId, OpenMode.ForWrite);
-                foreach (Solid3d solid in solids)
-                {
-                    solid.SetDatabaseDefaults(database);
-                    solid.Layer = layer;
-                    owner.AppendEntity(solid);
-                    group.AddNewlyCreatedDBObject(solid, true);
-                }
-
-                group.Commit();
-            }
-        }
-
-        private static List<Solid3d> ExtractBoundedSurface(TinSurface source,
-            BoundaryRegion outer, List<BoundaryRegion> holes, double height,
-            double midOrdinate)
-        {
-            var copies = new List<Solid3d>();
-            string stage = "creating the temporary TIN";
-            try
-            {
-                // Never commit the scratch surface or the database-resident native solids.
-                // Only detached copies pass back to the normal publication path.
-                using (var scratch = source.Database.TransactionManager.StartTransaction())
-                {
-                    ObjectId id = TinSurface.Create(source.Database, $"Marking-{Guid.NewGuid():N}");
-                    var clipped = (TinSurface)scratch.GetObject(id, OpenMode.ForWrite);
-                    stage = "pasting the source TIN";
-                    clipped.PasteSurface(source.ObjectId);
-                    stage = "applying the outer boundary";
-                    clipped.BoundariesDefinition.AddBoundaries(
-                        new ObjectIdCollection { outer.Boundary.ObjectId }, midOrdinate,
-                        Autodesk.Civil.SurfaceBoundaryType.Outer, true);
-                    foreach (BoundaryRegion hole in holes)
-                    {
-                        stage = $"applying hole {hole.Boundary.Handle}";
-                        clipped.BoundariesDefinition.AddBoundaries(
-                            new ObjectIdCollection { hole.Boundary.ObjectId }, midOrdinate,
-                            Autodesk.Civil.SurfaceBoundaryType.Hide, true);
-                    }
-
-                    stage = "rebuilding the bounded TIN";
-                    clipped.Rebuild();
-                    stage = "extracting the constant-thickness solid";
-                    var ids = clipped.CreateSolidsAtDepth(height, outer.Boundary.Layer, 256);
-                    double volume = 0;
-                    foreach (ObjectId solidId in ids)
-                    {
-                        var solid = (Solid3d)scratch.GetObject(solidId, OpenMode.ForRead);
-                        volume += solid.MassProperties.Volume;
-                        copies.Add((Solid3d)solid.Clone());
-                    }
-
-                    // Native extraction can succeed on just the covered part of a footprint.
-                    double area = outer.Area - holes.Sum(hole => hole.Area);
-                    double perimeter = outer.Boundary.Length + holes.Sum(hole => hole.Boundary.Length);
-                    double areaError = Math.Abs(volume / Math.Abs(height) - area);
-                    double allowance = Math.Min(area * 0.01, perimeter * midOrdinate + area * 1e-6);
-                    if (copies.Count == 0 || volume <= 0 || !IsFinite(areaError) || areaError > allowance)
-                    {
-                        throw new InvalidOperationException(
-                            "Extracted volume does not cover the requested footprint and thickness.");
-                    }
-
-                    scratch.Abort();
-                }
-
-                return copies;
-            }
-            catch (System.Exception exception)
-            {
-                DisposeSolids(copies);
-                throw new InvalidOperationException($"{stage}: {exception.Message}", exception);
-            }
-        }
-
-        private static Solid3d CreatePlanarSolid(
-            Region region,
-            double regionElevation,
-            double baseElevation,
-            double height,
-            Vector3d coordinateOffset)
-        {
-            if (!IsFinite(baseElevation))
-            {
-                throw new InvalidOperationException(
-                    "The target elevation is invalid.");
-            }
-
-            region.TransformBy(Matrix3d.Displacement(new Vector3d(
-                0,
-                0,
-                baseElevation - regionElevation)));
-            region.TransformBy(Matrix3d.Displacement(coordinateOffset));
-
-            var solid = new Solid3d();
-            try
-            {
-                solid.Extrude(region, height, 0);
-                return solid;
-            }
-            catch (System.Exception exception)
-            {
-                solid.Dispose();
-                throw new InvalidOperationException(
-                    $"Could not extrude the marking region: {exception.Message}",
-                    exception);
-            }
-        }
-
         private static Vector3d GetBoundaryCoordinateOffset(
             List<Polyline> boundaries)
         {
@@ -4344,120 +3797,6 @@ namespace SolidsFromPolylines
                 minX + (maxX - minX) / 2.0,
                 minY + (maxY - minY) / 2.0,
                 minZ + (maxZ - minZ) / 2.0);
-        }
-
-        private static Extents3d TranslateExtents(
-            Extents3d extents,
-            Vector3d displacement)
-        {
-            return new Extents3d(
-                extents.MinPoint + displacement,
-                extents.MaxPoint + displacement);
-        }
-
-        private static string DescribeBoundary(Polyline boundary)
-        {
-            try
-            {
-                Extents3d extents = boundary.GeometricExtents;
-                return $"Vertices: {boundary.NumberOfVertices}; " +
-                       $"WCS bounds X [{extents.MinPoint.X}, {extents.MaxPoint.X}], " +
-                       $"Y [{extents.MinPoint.Y}, {extents.MaxPoint.Y}], " +
-                       $"Z [{extents.MinPoint.Z}, {extents.MaxPoint.Z}].";
-            }
-            catch
-            {
-                return $"Vertices: {boundary.NumberOfVertices}; " +
-                       "WCS bounds unavailable.";
-            }
-        }
-
-        private static void AssignContainingRegions(
-            List<BoundaryRegion> regions)
-        {
-            for (int childIndex = 0; childIndex < regions.Count; childIndex++)
-            {
-                BoundaryRegion child = regions[childIndex];
-                double smallestParentArea = double.MaxValue;
-                for (int candidateIndex = 0;
-                     candidateIndex < regions.Count;
-                     candidateIndex++)
-                {
-                    if (candidateIndex == childIndex)
-                    {
-                        continue;
-                    }
-
-                    BoundaryRegion candidate = regions[candidateIndex];
-                    if (Math.Abs(candidate.Elevation - child.Elevation) >
-                            GeometryTolerance ||
-                        candidate.Area <= child.Area + GeometryTolerance ||
-                        candidate.Area >= smallestParentArea ||
-                        !ExtentsContain(candidate.Extents, child.Extents))
-                    {
-                        continue;
-                    }
-
-                    if (ContainsRegion(candidate, child))
-                    {
-                        child.ParentIndex = candidateIndex;
-                        smallestParentArea = candidate.Area;
-                    }
-                }
-            }
-
-            for (int i = 0; i < regions.Count; i++)
-            {
-                int parentIndex = regions[i].ParentIndex;
-                var visited = new HashSet<int> { i };
-                int depth = 0;
-                while (parentIndex >= 0)
-                {
-                    if (!visited.Add(parentIndex))
-                    {
-                        throw new InvalidOperationException(
-                            "The selected boundaries have cyclic nesting.");
-                    }
-
-                    depth++;
-                    parentIndex = regions[parentIndex].ParentIndex;
-                }
-
-                regions[i].Index = i;
-                regions[i].Depth = depth;
-            }
-        }
-
-        private static bool ContainsRegion(
-            BoundaryRegion outer,
-            BoundaryRegion inner)
-        {
-            try
-            {
-                using (var intersection = (Region)outer.Region.Clone())
-                using (var candidate = (Region)inner.Region.Clone())
-                {
-                    intersection.BooleanOperation(
-                        BooleanOperationType.BoolIntersect, candidate);
-                    if (intersection.IsNull)
-                    {
-                        return false;
-                    }
-
-                    double overlapArea =
-                        GetRegionArea(intersection, outer.Elevation);
-                    double tolerance = Math.Max(
-                        GeometryTolerance, inner.Area * 1e-9);
-                    return Math.Abs(overlapArea - inner.Area) <= tolerance;
-                }
-            }
-            catch (System.Exception)
-            {
-                // Overlapping or touching outlines can make the CAD kernel reject
-                // a Boolean intersection. Such outlines are independent solids,
-                // not nested hole boundaries; keep processing the rest of the set.
-                return false;
-            }
         }
 
         private static double GetRegionArea(Region region, double elevation)
@@ -4789,20 +4128,6 @@ namespace SolidsFromPolylines
             return !double.IsNaN(value) && !double.IsInfinity(value);
         }
 
-        private sealed class SolidCreationResult
-        {
-            public SolidCreationResult(
-                int solidsCreated,
-                List<BoundaryFailure> failures)
-            {
-                SolidsCreated = solidsCreated;
-                Failures = failures;
-            }
-
-            public int SolidsCreated { get; }
-            public List<BoundaryFailure> Failures { get; }
-        }
-
         private sealed class BoundaryFailure
         {
             public BoundaryFailure(ObjectId boundaryId, string message)
@@ -4861,33 +4186,6 @@ namespace SolidsFromPolylines
             public ObjectId ObjectId { get; }
             public Polyline Polyline { get; }
             public Extents3d Extents { get; }
-        }
-
-        private sealed class BoundaryRegion
-        {
-            public BoundaryRegion(
-                Polyline boundary,
-                Region region,
-                double area,
-                Extents3d extents,
-                double elevation)
-            {
-                Boundary = boundary;
-                Region = region;
-                Area = area;
-                Extents = extents;
-                Elevation = elevation;
-                ParentIndex = -1;
-            }
-
-            public Polyline Boundary { get; }
-            public Region Region { get; }
-            public double Area { get; }
-            public Extents3d Extents { get; }
-            public double Elevation { get; }
-            public int ParentIndex { get; set; }
-            public int Index { get; set; }
-            public int Depth { get; set; }
         }
 
     }

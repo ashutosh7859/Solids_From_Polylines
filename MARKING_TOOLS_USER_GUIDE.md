@@ -128,23 +128,22 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 3. Enter a positive or negative thickness.
 4. Choose how to handle nested boundaries if any are found.
 
-With a TIN surface, the default **Sampled TIN** mode adaptively samples elevations
-along the marking boundary and builds a closed sampled surface mesh that is
-converted to a solid. It does not enumerate or Boolean-unite TIN facets. The
-TIN must cover the points sampled along the boundaries. The mesh interpolates
-across the interior; it does not reproduce interior TIN breaklines. Sampling automatically targets 5 mm of boundary elevation error and accepts
-the current elevation approximation at the refinement limit. The separate XY outline tolerance
-stays at a 1 mm scale. Each loop can use up to 4,096 extra samples in addition
-to its original vertices.
-If sampled construction fails, the command retries on a temporary copy of the TIN
-clipped to the outer boundary and its holes. It checks the extracted volume against
-the footprint and thickness before accepting the result.
+With a TIN surface, elevations are sampled along the boundary at intervals no
+larger than 2 m, then refined where midpoint elevation differs from the linear
+interpolation by more than a tolerance clamped between 1 mm and 5 mm based on
+the requested thickness. Curved polyline segments are discretized to a 1 mm
+chord tolerance. The resulting closed mesh is validated before conversion to a
+solid, and its volume is checked against the footprint and thickness. If mesh
+construction fails twice, a best-fit sloped planar extrusion is attempted and
+accepted only when its deviation is within three times the sampling tolerance.
+The TIN must cover the points sampled along the boundaries. The mesh interpolates
+across the interior; it does not reproduce interior TIN breaklines.
 Thickness remains vertical: a positive value extends upward from the TIN and a
 negative value extends downward.
 
-Custom elevation disables surface selection and keeps the planar extrusion
-workflow. A positive thickness extrudes above the entered elevation; a negative
-thickness extrudes below it.
+Custom elevation disables surface selection and uses a constant elevation for
+the sampled mesh. A positive thickness extends above the entered elevation; a
+negative thickness extends below it.
 
 For nested boundaries, choose whether to:
 
