@@ -133,7 +133,8 @@ larger than 2 m, then refined where midpoint elevation differs from the linear
 interpolation by more than a tolerance clamped between 1 mm and 5 mm based on
 the requested thickness. Curved polyline segments are discretized to a 1 mm
 chord tolerance. The resulting closed mesh is validated before conversion to a
-solid, and its volume is checked against the footprint and thickness. If mesh
+solid without mesh optimization, preserving the arc facets, and its volume is
+checked against the footprint and thickness. If mesh
 construction fails twice, a best-fit sloped planar extrusion is attempted and
 accepted only when its deviation is within three times the sampling tolerance.
 The TIN must cover the points sampled along the boundaries. The mesh interpolates

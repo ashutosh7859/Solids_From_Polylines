@@ -696,15 +696,8 @@ namespace SolidsFromPolylines
             using (var mesh = new SubDMesh())
             {
                 mesh.SetSubDMesh(vertices, faceCollection, 0);
-                Solid3d solid;
-                try
-                {
-                    solid = mesh.ConvertToSolid(false, true);
-                }
-                catch (Exception)
-                {
-                    solid = mesh.ConvertToSolid(false, false);
-                }
+                // Preserve the discretized arc boundary instead of optimizing its facets away.
+                Solid3d solid = mesh.ConvertToSolid(false, false);
 
                 if (solid == null)
                 {
