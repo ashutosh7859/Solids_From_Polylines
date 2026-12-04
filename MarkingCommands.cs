@@ -4120,6 +4120,9 @@ namespace SolidsFromPolylines
             double markingArea = GetRegionArea(markingRegion, regionElevation);
             Extents3d markingExtents = markingRegion.GeometricExtents;
             double coveredArea = 0;
+            var intersectingTriangles = new List<SurfaceTriangle>();
+            double minimumSurfaceElevation = double.MaxValue;
+            double maximumSurfaceElevation = double.MinValue;
             Solid3d result = null;
             using (var sweepOptions = new SweepOptions())
             {
@@ -4152,32 +4155,17 @@ namespace SolidsFromPolylines
                                 continue;
                             }
 
-                            clippedRegion.TransformBy(
-                                GetTrianglePlaneTransform(
-                                    triangle, regionElevation));
-                            var piece = new Solid3d();
-                            try
-                            {
-                                piece.CreateExtrudedSolid(
-                                    clippedRegion,
-                                    new Vector3d(0, 0, height),
-                                    sweepOptions);
-                                if (result == null)
-                                {
-                                    result = piece;
-                                    piece = null;
-                                }
-                                else
-                                {
-                                    result.BooleanOperation(
-                                        BooleanOperationType.BoolUnite,
-                                        piece);
-                                }
-                            }
-                            finally
-                            {
-                                piece?.Dispose();
-                            }
+                            intersectingTriangles.Add(triangle);
+                            minimumSurfaceElevation = Math.Min(
+                                minimumSurfaceElevation,
+                                Math.Min(
+                                    triangle.First.Z,
+                                    Math.Min(triangle.Second.Z, triangle.Third.Z)));
+                            maximumSurfaceElevation = Math.Max(
+                                maximumSurfaceElevation,
+                                Math.Max(
+                                    triangle.First.Z,
+                                    Math.Max(triangle.Second.Z, triangle.Third.Z)));
                         }
                     }
 
@@ -4201,6 +4189,74 @@ namespace SolidsFromPolylines
                     {
                         throw new InvalidOperationException(
                             "The selected TIN has no visible triangles under the marking region.");
+                    }
+
+                    double verticalRange =
+                        maximumSurfaceElevation - minimumSurfaceElevation;
+                    double margin = Math.Max(
+                        GeometryTolerance * 100,
+                        Math.Max(verticalRange, Math.Abs(height)) * 1e-6);
+                    double prismBase = minimumSurfaceElevation +
+                        Math.Min(0, height) - margin;
+                    double prismTop = maximumSurfaceElevation +
+                        Math.Max(0, height) + margin;
+                    double prismHeight = prismTop - prismBase;
+                    if (!IsFinite(prismBase) || !IsFinite(prismHeight) ||
+                        prismHeight <= GeometryTolerance)
+                    {
+                        throw new InvalidOperationException(
+                            "Could not determine a finite vertical range for the TIN prism.");
+                    }
+
+                    using (var prismRegion = (Region)markingRegion.Clone())
+                    {
+                        prismRegion.TransformBy(Matrix3d.Displacement(
+                            new Vector3d(
+                                0, 0, prismBase - regionElevation)));
+                        using (var markingPrism = new Solid3d())
+                        {
+                            markingPrism.Extrude(
+                                prismRegion, prismHeight, 0);
+                            foreach (SurfaceTriangle triangle in intersectingTriangles)
+                            {
+                                using (Region triangleRegion =
+                                       CreateSpatialTriangleRegion(triangle))
+                                {
+                                    var piece = new Solid3d();
+                                    try
+                                    {
+                                        piece.CreateExtrudedSolid(
+                                            triangleRegion,
+                                            new Vector3d(0, 0, height),
+                                            sweepOptions);
+                                        piece.BooleanOperation(
+                                            BooleanOperationType.BoolIntersect,
+                                            markingPrism);
+                                        if (result == null)
+                                        {
+                                            result = piece;
+                                            piece = null;
+                                        }
+                                        else
+                                        {
+                                            result.BooleanOperation(
+                                                BooleanOperationType.BoolUnite,
+                                                piece);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        piece?.Dispose();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (result == null)
+                    {
+                        throw new InvalidOperationException(
+                            "The TIN prism did not intersect the marking region.");
                     }
 
                     result.TransformBy(Matrix3d.Displacement(coordinateOffset));
@@ -4239,52 +4295,29 @@ namespace SolidsFromPolylines
             }
         }
 
-        private static Matrix3d GetTrianglePlaneTransform(
-            SurfaceTriangle triangle,
-            double sourceElevation)
+        private static Region CreateSpatialTriangleRegion(
+            SurfaceTriangle triangle)
         {
-            double firstToSecondX = triangle.Second.X - triangle.First.X;
-            double firstToSecondY = triangle.Second.Y - triangle.First.Y;
-            double firstToThirdX = triangle.Third.X - triangle.First.X;
-            double firstToThirdY = triangle.Third.Y - triangle.First.Y;
-            double determinant =
-                firstToSecondX * firstToThirdY -
-                firstToThirdX * firstToSecondY;
-            if (!IsFinite(determinant) ||
-                Math.Abs(determinant) <= GeometryTolerance)
+            using (var vertices = new Point3dCollection
+                   {
+                       triangle.First,
+                       triangle.Second,
+                       triangle.Third
+                   })
+            using (var polyline = new Polyline3d(
+                       Poly3dType.SimplePoly, vertices, closed: true))
             {
-                throw new InvalidOperationException(
-                    "The selected TIN contains a degenerate triangle.");
-            }
+                var curves = new DBObjectCollection { polyline };
+                DBObjectCollection regions = Region.CreateFromCurves(curves);
+                if (regions.Count != 1 || regions[0] is not Region region)
+                {
+                    DisposeAll(regions);
+                    throw new InvalidOperationException(
+                        "A visible TIN triangle could not be converted to a planar 3D region.");
+                }
 
-            double firstToSecondZ = triangle.Second.Z - triangle.First.Z;
-            double firstToThirdZ = triangle.Third.Z - triangle.First.Z;
-            double slopeX =
-                (firstToSecondZ * firstToThirdY -
-                 firstToThirdZ * firstToSecondY) / determinant;
-            double slopeY =
-                (firstToSecondX * firstToThirdZ -
-                 firstToThirdX * firstToSecondZ) / determinant;
-            double intercept =
-                triangle.First.Z -
-                slopeX * triangle.First.X -
-                slopeY * triangle.First.Y;
-            if (!IsFinite(slopeX) || !IsFinite(slopeY) ||
-                !IsFinite(intercept))
-            {
-                throw new InvalidOperationException(
-                    "The selected TIN contains an invalid triangle plane.");
+                return region;
             }
-
-            return Matrix3d.AlignCoordinateSystem(
-                new Point3d(0, 0, sourceElevation),
-                Vector3d.XAxis,
-                Vector3d.YAxis,
-                Vector3d.ZAxis,
-                new Point3d(0, 0, intercept),
-                new Vector3d(1, 0, slopeX),
-                new Vector3d(0, 1, slopeY),
-                Vector3d.ZAxis);
         }
 
         private static Vector3d GetBoundaryCoordinateOffset(
