@@ -244,10 +244,20 @@ namespace SolidsFromPolylines
                     }
 
                     P3[] xy = Discretize(pl, oneMm, weld);
-                    double area = Math.Abs(SignedArea(xy));
-                    if (xy.Length < 3 || area <= weld * weld)
+                    if (xy.Length < 3)
                     {
-                        throw new InvalidOperationException("Boundary has zero or invalid area.");
+                        throw new InvalidOperationException(
+                            $"Only {xy.Length} outline points remain after welding at 0.1 mm " +
+                            $"({pl.NumberOfVertices} source vertices).");
+                    }
+
+                    double area = Math.Abs(SignedArea(xy));
+                    if (!IsFinite(area) || area <= weld * weld)
+                    {
+                        throw new InvalidOperationException(
+                            $"Net XY area is {area / (oneMm * oneMm):G6} mm² " +
+                            $"({xy.Length} outline points; must exceed 0.01 mm²). " +
+                            "Check for a retraced or self-crossing outline.");
                     }
 
                     var loop = new Loop
@@ -303,6 +313,12 @@ namespace SolidsFromPolylines
                 }
 
                 int k = (int)Math.Ceiling(sweep / maxAngle);
+                // A two-vertex arc and its return chord must not sample as two lines.
+                if (n == 2)
+                {
+                    k = Math.Max(2, k);
+                }
+
                 if (k > 4000)
                 {
                     throw new InvalidOperationException("An arc needs too many segments.");
@@ -1131,10 +1147,11 @@ namespace SolidsFromPolylines
         private static double SignedArea(P3[] ring)
         {
             double area = 0;
-            for (int i = 0; i < ring.Length; i++)
+            // Work relative to the first vertex: absolute survey coordinates can
+            // lose the entire area of a narrow marking in the shoelace products.
+            for (int i = 1; i + 1 < ring.Length; i++)
             {
-                P3 a = ring[i], b = ring[(i + 1) % ring.Length];
-                area += a.X * b.Y - b.X * a.Y;
+                area += Cross2(ring[0], ring[i], ring[i + 1]);
             }
 
             return area / 2.0;
