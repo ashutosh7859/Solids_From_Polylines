@@ -91,8 +91,26 @@ namespace SolidsFromPolylines
             using (var mesh = new SubDMesh())
             {
                 mesh.SetSubDMesh(vertices, faces, 0);
-                Solid3d solid = mesh.ConvertToSolid(
-                    convertAsSmooth: false, optimize: true);
+                Solid3d solid;
+                try
+                {
+                    solid = mesh.ConvertToSolid(convertAsSmooth: false, optimize: true);
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception exception)
+                    when (exception.ErrorStatus == Autodesk.AutoCAD.Runtime.ErrorStatus.AmbiguousInput)
+                {
+                    // Preserve facets when the modeler cannot optimize the mesh.
+                    try
+                    {
+                        solid = mesh.ConvertToSolid(convertAsSmooth: false, optimize: false);
+                    }
+                    catch (Autodesk.AutoCAD.Runtime.Exception retryException)
+                    {
+                        throw new InvalidOperationException(
+                            $"Mesh conversion failed even without face merging ({samples.Count} samples): " +
+                            retryException.Message, retryException);
+                    }
+                }
                 if (solid == null)
                 {
                     throw new InvalidOperationException(
@@ -248,7 +266,17 @@ namespace SolidsFromPolylines
             TinSurface surface,
             Vector3d coordinateOffset)
         {
-            double elevation = surface.FindElevationAtXY(point.X, point.Y);
+            double elevation;
+            try
+            {
+                elevation = surface.FindElevationAtXY(point.X, point.Y);
+            }
+            catch (Autodesk.AutoCAD.Runtime.Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"TIN elevation lookup failed at X={point.X:R}, Y={point.Y:R}: " +
+                    exception.Message, exception);
+            }
             if (!IsFinite(elevation))
             {
                 throw new InvalidOperationException(
