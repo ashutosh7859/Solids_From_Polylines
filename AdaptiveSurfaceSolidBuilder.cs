@@ -106,9 +106,16 @@ namespace SolidsFromPolylines
                     }
                     catch (Autodesk.AutoCAD.Runtime.Exception retryException)
                     {
-                        throw new InvalidOperationException(
-                            $"Mesh conversion failed even without face merging ({samples.Count} samples): " +
-                            retryException.Message, retryException);
+                        try
+                        {
+                            solid = ExtrudeCapTriangles(polygon, triangles, elevationOrigin, height);
+                        }
+                        catch (System.Exception extrusionError)
+                        {
+                            throw new InvalidOperationException(
+                                $"Mesh conversion: {retryException.Message} ({samples.Count} samples); " +
+                                $"triangle extrusion: {extrusionError.Message}", extrusionError);
+                        }
                     }
                 }
                 if (solid == null)
@@ -128,6 +135,50 @@ namespace SolidsFromPolylines
                     solid.Dispose();
                     throw;
                 }
+            }
+        }
+
+        private static Solid3d ExtrudeCapTriangles(
+            List<SurfaceSample> polygon, List<Triangle> triangles, double elevationOrigin, double height)
+        {
+            Solid3d result = null;
+            double expectedVolume = 0;
+            try
+            {
+                using var options = new SweepOptions();
+                // Reverse ear-clipping order: each added prism shares a side
+                // with the body already assembled, even for concave outlines.
+                for (int index = triangles.Count - 1; index >= 0; index--)
+                {
+                    Triangle triangle = triangles[index];
+                    SurfaceSample a = polygon[triangle.First];
+                    SurfaceSample b = polygon[triangle.Second];
+                    SurfaceSample c = polygon[triangle.Third];
+                    expectedVolume += Cross(a, b, c) * Math.Abs(height) / 2;
+                    var points = new Point3dCollection();
+                    foreach (SurfaceSample corner in new[] { a, b, c })
+                    {
+                        points.Add(new Point3d(corner.X, corner.Y, corner.Elevation - elevationOrigin));
+                    }
+
+                    using var outline = new Polyline3d(Poly3dType.SimplePoly, points, true);
+                    using var prism = new Solid3d();
+                    prism.CreateExtrudedSolid(outline, new Vector3d(0, 0, height), options);
+                    if (result == null)
+                        result = (Solid3d)prism.Clone();
+                    else
+                        result.BooleanOperation(BooleanOperationType.BoolUnite, prism);
+                }
+
+                double volume = result.MassProperties.Volume;
+                if (!IsFinite(volume) || Math.Abs(volume - expectedVolume) > expectedVolume * 1e-6)
+                    throw new InvalidOperationException("United prisms do not cover the sampled cap.");
+                return result;
+            }
+            catch
+            {
+                result?.Dispose();
+                throw;
             }
         }
 
