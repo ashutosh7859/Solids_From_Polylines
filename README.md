@@ -33,6 +33,9 @@ Solids tab when the ribbon is ready. Both builds expose the same commands:
 `MARKING_BLOCK`, and `MARKING_BLOCK_LAYER`. Batch dialog actions are invoked
 internally and do not register extra command-line command names.
 
+For the current end-user workflow, see
+[MARKING_TOOLS_USER_GUIDE.md](MARKING_TOOLS_USER_GUIDE.md).
+
 ## Commands
 
 - `MARKING_PREP` creates closed marking-boundary polylines from selected
@@ -78,19 +81,23 @@ internally and do not register extra command-line command names.
   the requested maximum deviation. Only horizontal circles and full ellipses
   are supported. Choose whether to keep or delete each source curve;
   unsupported curves are retained and reported.
-- `MARKING_SOLIDS` opens a Windows Forms picker, selecting the first surface by
-  default, or lets you enable a custom elevation (default 0). Custom elevation
-  disables surface selection and is used instead of sampling a surface at each
-  selected boundary group's centroid. The planar region is then extruded by the
-  signed thickness. When nested boundaries are detected, choose whether to
-  create the existing annular solid (the Enter/default choice), create that
-  solid plus a separately thickened inner solid, or skip nested groups while
-  processing unrelated boundaries. Open or non-horizontal polylines are
-  skipped and retained while other valid boundaries continue. If an open
-  polyline's extents contain or are contained by a selected closed boundary at
-  the same elevation, both are skipped as a possibly incomplete annular pair.
-  Boundaries are erased only after solid creation succeeds; failed or skipped
-  boundaries are retained and colored yellow.
+- `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
+  selecting the first TIN by default, or lets you enable a custom elevation
+  (default 0). With a TIN, the command clips its visible triangles to each
+  marking region, so the solid follows the TIN facets instead of using one
+  centroid elevation. The signed thickness remains vertical: positive extends
+  upward from the TIN and negative downward. The selected TIN must cover the
+  entire marking region; incomplete coverage fails the group rather than
+  creating a partial solid. Custom elevation retains the planar extrusion
+  workflow. When nested boundaries are detected, choose whether to create the
+  existing annular solid (the Enter/default choice), create that solid plus a
+  separately thickened inner solid, or skip nested groups while processing
+  unrelated boundaries. Open or non-horizontal polylines are skipped and
+  retained while other valid boundaries continue. If an open polyline's
+  extents contain or are contained by a selected closed boundary at the same
+  elevation, both are skipped as a possibly incomplete annular pair. Boundaries
+  are erased only after solid creation succeeds; failed or skipped boundaries
+  are retained and colored yellow.
 - `MARKING_BLOCK` prompts for one 3D solid, then collects all 3D solids
   directly in Model Space on that solid's layer. It replaces them in place
   with one block reference using the origin as the block base point; no base
