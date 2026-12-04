@@ -3715,8 +3715,6 @@ namespace SolidsFromPolylines
                     }
 
                     AssignContainingRegions(boundaryRegions);
-                    var owner = (BlockTableRecord)transaction.GetObject(
-                        database.CurrentSpaceId, OpenMode.ForWrite);
                     int solidsCreated = 0;
                     var erasedBoundaryIds = new HashSet<ObjectId>();
                     var nestedGroupRoots = new HashSet<int>();
@@ -3770,18 +3768,9 @@ namespace SolidsFromPolylines
                                 outlineTolerance,
                                 elevationTolerance);
 
-                            foreach (Solid3d solid in solids)
-                            {
-                                using (solid)
-                                {
-                                    solid.SetDatabaseDefaults(database);
-                                    solid.Layer = boundaryRegion.Boundary.Layer;
-                                    owner.AppendEntity(solid);
-                                    transaction.AddNewlyCreatedDBObject(solid, true);
-                                    solidsCreated++;
-                                }
-                            }
-
+                            AppendSolidGroup(database, boundaryRegion.Boundary.Layer, solids);
+                            solidsCreated += solids.Count;
+                            DisposeSolids(solids);
                             solids = null;
                             erasedBoundaryIds.Add(boundaryRegion.Boundary.ObjectId);
                             if (nestedMode != "AnnularInner")
@@ -3807,19 +3796,9 @@ namespace SolidsFromPolylines
                                             coordinateOffset,
                                             outlineTolerance,
                                             elevationTolerance);
-                                        foreach (Solid3d innerSolid in innerSolids)
-                                        {
-                                            using (innerSolid)
-                                            {
-                                                innerSolid.SetDatabaseDefaults(database);
-                                                innerSolid.Layer = hole.Boundary.Layer;
-                                                owner.AppendEntity(innerSolid);
-                                                transaction.AddNewlyCreatedDBObject(
-                                                    innerSolid, true);
-                                                solidsCreated++;
-                                            }
-                                        }
-
+                                        AppendSolidGroup(database, hole.Boundary.Layer, innerSolids);
+                                        solidsCreated += innerSolids.Count;
+                                        DisposeSolids(innerSolids);
                                         innerSolids = null;
                                         erasedBoundaryIds.Add(hole.Boundary.ObjectId);
                                     }
@@ -4092,6 +4071,35 @@ namespace SolidsFromPolylines
             double outlineTolerance,
             double elevationTolerance)
         {
+            if (!customElevation.HasValue)
+            {
+                if (surface == null)
+                {
+                    throw new InvalidOperationException("No TIN surface selected.");
+                }
+
+                try
+                {
+                    return new List<Solid3d> { AdaptiveSurfaceSolidBuilder.Create(
+                        boundaryRegion.Boundary, holes.ConvertAll(hole => hole.Boundary),
+                        surface, height, outlineTolerance, elevationTolerance) };
+                }
+                catch (System.Exception sampledError)
+                {
+                    try
+                    {
+                        return ExtractBoundedSurface(surface, boundaryRegion, holes,
+                            height, outlineTolerance);
+                    }
+                    catch (System.Exception nativeError)
+                    {
+                        throw new InvalidOperationException(
+                            $"Sampled solid: {sampledError.Message}; " +
+                            $"bounded TIN extraction: {nativeError.Message}", nativeError);
+                    }
+                }
+            }
+
             using (var region = (Region)boundaryRegion.Region.Clone())
             {
                 foreach (BoundaryRegion hole in holes)
@@ -4119,32 +4127,93 @@ namespace SolidsFromPolylines
                         "The marking region is empty after applying its holes.");
                 }
 
-                if (customElevation.HasValue)
-                {
-                    return new List<Solid3d> { CreatePlanarSolid(
+                return new List<Solid3d> { CreatePlanarSolid(
                         region,
                         boundaryRegion.Elevation,
                         customElevation.Value,
                         height,
                         coordinateOffset) };
+            }
+        }
+
+        private static void AppendSolidGroup(Database database, string layer, List<Solid3d> solids)
+        {
+            // Native extraction can return several bodies. Publish all or none.
+            using (var group = database.TransactionManager.StartTransaction())
+            {
+                var owner = (BlockTableRecord)group.GetObject(database.CurrentSpaceId, OpenMode.ForWrite);
+                foreach (Solid3d solid in solids)
+                {
+                    solid.SetDatabaseDefaults(database);
+                    solid.Layer = layer;
+                    owner.AppendEntity(solid);
+                    group.AddNewlyCreatedDBObject(solid, true);
                 }
 
-                if (surface == null)
+                group.Commit();
+            }
+        }
+
+        private static List<Solid3d> ExtractBoundedSurface(TinSurface source,
+            BoundaryRegion outer, List<BoundaryRegion> holes, double height,
+            double midOrdinate)
+        {
+            var copies = new List<Solid3d>();
+            string stage = "creating the temporary TIN";
+            try
+            {
+                // Never commit the scratch surface or the database-resident native solids.
+                // Only detached copies pass back to the normal publication path.
+                using (var scratch = source.Database.TransactionManager.StartTransaction())
                 {
-                    throw new InvalidOperationException(
-                        "A TIN surface or custom elevation must be selected.");
+                    ObjectId id = TinSurface.Create(source.Database, $"Marking-{Guid.NewGuid():N}");
+                    var clipped = (TinSurface)scratch.GetObject(id, OpenMode.ForWrite);
+                    stage = "pasting the source TIN";
+                    clipped.PasteSurface(source.ObjectId);
+                    stage = "applying the outer boundary";
+                    clipped.BoundariesDefinition.AddBoundaries(
+                        new ObjectIdCollection { outer.Boundary.ObjectId }, midOrdinate,
+                        Autodesk.Civil.SurfaceBoundaryType.Outer, true);
+                    foreach (BoundaryRegion hole in holes)
+                    {
+                        stage = $"applying hole {hole.Boundary.Handle}";
+                        clipped.BoundariesDefinition.AddBoundaries(
+                            new ObjectIdCollection { hole.Boundary.ObjectId }, midOrdinate,
+                            Autodesk.Civil.SurfaceBoundaryType.Hide, true);
+                    }
+
+                    stage = "rebuilding the bounded TIN";
+                    clipped.Rebuild();
+                    stage = "extracting the constant-thickness solid";
+                    var ids = clipped.CreateSolidsAtDepth(height, outer.Boundary.Layer, 256);
+                    double volume = 0;
+                    foreach (ObjectId solidId in ids)
+                    {
+                        var solid = (Solid3d)scratch.GetObject(solidId, OpenMode.ForRead);
+                        volume += solid.MassProperties.Volume;
+                        copies.Add((Solid3d)solid.Clone());
+                    }
+
+                    // Native extraction can succeed on just the covered part of a footprint.
+                    double area = outer.Area - holes.Sum(hole => hole.Area);
+                    double perimeter = outer.Boundary.Length + holes.Sum(hole => hole.Boundary.Length);
+                    double areaError = Math.Abs(volume / Math.Abs(height) - area);
+                    double allowance = Math.Min(area * 0.01, perimeter * midOrdinate + area * 1e-6);
+                    if (copies.Count == 0 || volume <= 0 || !IsFinite(areaError) || areaError > allowance)
+                    {
+                        throw new InvalidOperationException(
+                            "Extracted volume does not cover the requested footprint and thickness.");
+                    }
+
+                    scratch.Abort();
                 }
 
-                return new List<Solid3d>
-                {
-                    AdaptiveSurfaceSolidBuilder.Create(
-                        boundaryRegion.Boundary,
-                        holes.ConvertAll(hole => hole.Boundary),
-                        surface,
-                        height,
-                        outlineTolerance,
-                        elevationTolerance)
-                };
+                return copies;
+            }
+            catch (System.Exception exception)
+            {
+                DisposeSolids(copies);
+                throw new InvalidOperationException($"{stage}: {exception.Message}", exception);
             }
         }
 

@@ -91,7 +91,8 @@ For the current end-user workflow, see
   downward. The TIN must cover the sampled boundary points. The mesh interpolates
   across the interior rather than following interior TIN breaklines. Boundary
   sampling automatically targets 5 mm of elevation error (best effort at the refinement limit) and a separate 1 mm-scale XY tolerance. Each loop can add up to 4,096
-  samples beyond its original vertices. Custom elevation retains the planar
+  samples beyond its original vertices. If sampled construction fails, native solid
+  extraction is retried on a temporary bounded TIN. Custom elevation retains the planar
   extrusion workflow. When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing

@@ -136,6 +136,9 @@ across the interior; it does not reproduce interior TIN breaklines. Sampling aut
 the current elevation approximation at the refinement limit. The separate XY outline tolerance
 stays at a 1 mm scale. Each loop can use up to 4,096 extra samples in addition
 to its original vertices.
+If sampled construction fails, the command retries on a temporary copy of the TIN
+clipped to the outer boundary and its holes. It checks the extracted volume against
+the footprint and thickness before accepting the result.
 Thickness remains vertical: a positive value extends upward from the TIN and a
 negative value extends downward.
 
