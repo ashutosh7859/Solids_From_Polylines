@@ -83,7 +83,9 @@ For the current end-user workflow, see
   unsupported curves are retained and reported.
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
-  (default 0). With a TIN, **Sampled TIN** adaptively samples
+  (default 0). For boundaries or holes with circular arcs, the original curved
+  profile is extruded at custom elevation or intersected with a signed-depth
+  TIN solid. For straight-sided boundaries, **Sampled TIN** adaptively samples
   elevations along the marking boundary and builds a closed surface mesh that
   is converted to a solid, so it does not enumerate or Boolean-unite TIN
   facets. The signed

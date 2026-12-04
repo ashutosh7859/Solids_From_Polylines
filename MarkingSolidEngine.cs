@@ -48,6 +48,7 @@ namespace SolidsFromPolylines
             public P3[] Xy;
             public double Area;
             public double Weld;
+            public bool HasArcs;
             public double MinX, MinY, MaxX, MaxY;
             public int Parent = -1;
             public double ParentArea = double.MaxValue;
@@ -161,7 +162,10 @@ namespace SolidsFromPolylines
                     Solid3d solid = null;
                     try
                     {
-                        solid = BuildSolid(node, holes, elev, t, oneMm, out bool approximated);
+                        bool approximated = false;
+                        solid = node.HasArcs || holes.Any(h => h.HasArcs)
+                            ? BuildCurvedSolid(db, node, holes, surfaceId, customElevation, t, oneMm)
+                            : BuildSolid(node, holes, elev, t, oneMm, out approximated);
                         solid.SetDatabaseDefaults(db);
                         solid.LayerId = node.Pl.LayerId;
                         owner.AppendEntity(solid);
@@ -254,7 +258,8 @@ namespace SolidsFromPolylines
                             $"INSUNITS={db.Insunits}). Check for a doubled-back centerline.");
                     }
 
-                    double area = Math.Abs(SignedArea(xy));
+                    bool hasArcs = pl.HasBulges;
+                    double area = hasArcs ? Math.Abs(pl.Area) : Math.Abs(SignedArea(xy));
                     if (!IsFinite(area) || area <= defaultWeld * defaultWeld)
                     {
                         throw new InvalidOperationException(
@@ -270,6 +275,7 @@ namespace SolidsFromPolylines
                         Xy = xy,
                         Area = area,
                         Weld = weld,
+                        HasArcs = hasArcs,
                         MinX = xy.Min(v => v.X),
                         MaxX = xy.Max(v => v.X),
                         MinY = xy.Min(v => v.Y),
@@ -316,12 +322,7 @@ namespace SolidsFromPolylines
                     throw new InvalidOperationException("An arc could not be discretized.");
                 }
 
-                int k = (int)Math.Ceiling(sweep / maxAngle);
-                // A two-vertex arc and its return chord must not sample as two lines.
-                if (n == 2)
-                {
-                    k = Math.Max(2, k);
-                }
+                int k = Math.Max(2, (int)Math.Ceiling(sweep / maxAngle));
 
                 if (k > 4000)
                 {
@@ -469,6 +470,111 @@ namespace SolidsFromPolylines
         // ------------------------------------------------------------------
         // Solid construction with fallback chain
         // ------------------------------------------------------------------
+
+        // Keep the original circular edges in ACIS. Samples used for nesting
+        // are never used as the extrusion profile for a curved marking.
+        private static Region ArcProfile(Polyline source, Point3d origin)
+        {
+            using var outline = (Polyline)source.Clone();
+            Point3d start = outline.GetPoint3dAt(0);
+            outline.TransformBy(Matrix3d.Displacement(
+                new Vector3d(-origin.X, -origin.Y, -start.Z)));
+            using var curves = new DBObjectCollection { outline };
+            using DBObjectCollection regions = Region.CreateFromCurves(curves);
+            if (regions.Count == 1 && regions[0] is Region region)
+            {
+                return region;
+            }
+
+            foreach (DBObject item in regions)
+            {
+                item.Dispose();
+            }
+            throw new InvalidOperationException("The original curved outline did not form one region.");
+        }
+
+        private static Solid3d ExtrudeProfile(Region profile, double baseZ, double height)
+        {
+            var solid = new Solid3d();
+            try
+            {
+                using var options = new SweepOptions();
+                solid.CreateExtrudedSolid(profile, new Vector3d(0, 0, height), options);
+                solid.TransformBy(Matrix3d.Displacement(new Vector3d(0, 0, baseZ)));
+                return solid;
+            }
+            catch
+            {
+                solid.Dispose();
+                throw;
+            }
+        }
+
+        private static Solid3d BuildCurvedSolid(Database db, Loop outer, List<Loop> holes,
+            ObjectId? surfaceId, double? elevation, double thickness, double oneMm)
+        {
+            Point3d origin = outer.Pl.GetPoint3dAt(0);
+            using Region profile = ArcProfile(outer.Pl, origin);
+            foreach (Loop hole in holes)
+            {
+                using Region cut = ArcProfile(hole.Pl, origin);
+                profile.BooleanOperation(BooleanOperationType.BoolSubtract, cut);
+            }
+
+            double expected = profile.Area * Math.Abs(thickness);
+            Solid3d result = null;
+            try
+            {
+                if (elevation.HasValue)
+                {
+                    result = ExtrudeProfile(profile, elevation.Value, thickness);
+                }
+                else
+                {
+                    // Extract a slightly larger terrain patch. Clipping the TIN
+                    // directly to the arc would tessellate it back into chords.
+                    Extents3d box = outer.Pl.GeometricExtents;
+                    double x0 = box.MinPoint.X - oneMm, x1 = box.MaxPoint.X + oneMm;
+                    double y0 = box.MinPoint.Y - oneMm, y1 = box.MaxPoint.Y + oneMm;
+                    using var border = new Point3dCollection(new[] {
+                        new Point3d(x0, y0, 0), new Point3d(x1, y0, 0),
+                        new Point3d(x1, y1, 0), new Point3d(x0, y1, 0)
+                    });
+                    using var scratch = db.TransactionManager.StartTransaction();
+                    ObjectId patchId = TinSurface.Create(db, $"Marking-{Guid.NewGuid():N}");
+                    var patch = (TinSurface)scratch.GetObject(patchId, OpenMode.ForWrite);
+                    patch.PasteSurface(surfaceId.Value);
+                    patch.BoundariesDefinition.AddBoundaries(border, oneMm,
+                        Autodesk.Civil.SurfaceBoundaryType.Outer, true);
+                    patch.Rebuild();
+                    foreach (ObjectId id in patch.CreateSolidsAtDepth(thickness, "0", 256))
+                    {
+                        var body = (Solid3d)scratch.GetObject(id, OpenMode.ForRead);
+                        Extents3d ext = body.GeometricExtents;
+                        using var local = (Solid3d)body.Clone();
+                        local.TransformBy(Matrix3d.Displacement(new Vector3d(-origin.X, -origin.Y, 0)));
+                        using Solid3d prism = ExtrudeProfile(profile, ext.MinPoint.Z - oneMm,
+                            ext.MaxPoint.Z - ext.MinPoint.Z + 2 * oneMm);
+                        if (!prism.CheckInterference(local)) continue;
+                        prism.BooleanOperation(BooleanOperationType.BoolIntersect, local);
+                        if (result == null) result = (Solid3d)prism.Clone();
+                        else result.BooleanOperation(BooleanOperationType.BoolUnite, prism);
+                    }
+                    scratch.Abort();
+                }
+
+                if (result == null)
+                    throw new InvalidOperationException("The TIN does not cover the curved footprint.");
+                CheckVolume(result, expected);
+                result.TransformBy(Matrix3d.Displacement(new Vector3d(origin.X, origin.Y, 0)));
+                return result;
+            }
+            catch
+            {
+                result?.Dispose();
+                throw;
+            }
+        }
 
         private static Solid3d BuildSolid(
             Loop outer, List<Loop> holes, Func<double, double, double> elev,

@@ -2434,6 +2434,18 @@ namespace SolidsFromPolylines
             out bool needsReview)
         {
             needsReview = false;
+            if (!path.Closed && path.NumberOfVertices == 2 &&
+                path.GetSegmentType(0) == SegmentType.Arc)
+            {
+                using CircularArc2d arc = path.GetArcSegment2dAt(0);
+                Point2d start = path.GetPoint2dAt(0);
+                double angle = Math.Atan2(start.Y - arc.Center.Y, start.X - arc.Center.X);
+                Polyline sector = CreateCircularDashBoundary(source, arc.Center, arc.Radius,
+                    angle, Math.Sign(path.GetBulgeAt(0)), 2 * halfWidth, 0, path.Length);
+                sector.Normal = path.Normal;
+                return new List<Polyline> { sector };
+            }
+
             List<Polyline> boundaries = null;
             try
             {
@@ -2466,6 +2478,13 @@ namespace SolidsFromPolylines
                     {
                         overlapRepairException = exception;
                     }
+                }
+
+                if (path.HasBulges)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not preserve the curved offsets: {offsetException.Message}",
+                        overlapRepairException ?? offsetException);
                 }
 
                 try
@@ -3460,7 +3479,8 @@ namespace SolidsFromPolylines
             for (int i = 0; i < distances.Count; i++)
             {
                 double distance = distances[i];
-                Point3d point = source.GetPointAtDist(distance);
+                Point3d point = source.GetPointAtDist(distance)
+                    .TransformBy(Matrix3d.WorldToPlane(source.Normal));
                 double bulge = 0;
                 if (i < distances.Count - 1)
                 {

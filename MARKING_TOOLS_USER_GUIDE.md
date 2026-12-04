@@ -34,8 +34,9 @@ General line and circular-arc segments use exact polyline offset and region
 operations. Open paths produce capped boundaries. Closed paths produce inner
 and outer loops. If a closed offset has a clear partial overlap, a planar
 Boolean repair is attempted; if repair succeeds, the original is retained and
-colored magenta for review. If exact offset repair fails, a beveled-offset
-fallback is attempted.
+colored magenta for review. A single-arc dash uses concentric circular edges
+and straight end caps. Only straight paths use the beveled-offset fallback;
+a failed curved offset is not replaced by straight edges.
 
 ## MARKING_PREP_BATCH
 
@@ -128,12 +129,17 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 3. Enter a positive or negative thickness.
 4. Choose how to handle nested boundaries if any are found.
 
-With a TIN surface, elevations are sampled along the boundary at intervals no
+If the outer boundary or a hole contains circular arcs, the solid uses the
+original curved profile. At a custom elevation it is extruded directly. On a
+TIN it clips a constant-thickness terrain solid, preserving the curved sides
+and the terrain facets across the interior. A failed curved solid is retained
+as a boundary, not replaced with a straight-sided mesh.
+
+For straight-sided boundaries on a TIN, elevations are sampled at intervals no
 larger than 2 m, then refined where midpoint elevation differs from the linear
 interpolation by more than a tolerance clamped between 1 mm and 5 mm based on
-the requested thickness. Curved polyline segments are discretized to a 1 mm
-chord tolerance. The resulting closed mesh is validated before conversion to a
-solid without mesh optimization, preserving the arc facets, and its volume is
+the requested thickness. The resulting closed mesh is validated before conversion to a
+solid, and its volume is
 checked against the footprint and thickness. If mesh
 construction fails twice, a best-fit sloped planar extrusion is attempted and
 accepted only when its deviation is within three times the sampling tolerance.
