@@ -83,19 +83,13 @@ For the current end-user workflow, see
   unsupported curves are retained and reported.
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
-  (default 0). For boundaries or holes with circular arcs, the original curved
-  profile is extruded at custom elevation or intersected with a signed-depth
-  TIN solid. For straight-sided boundaries, **Sampled TIN** adaptively samples
-  elevations along the marking boundary and builds a closed surface mesh that
-  is converted to a solid, so it does not enumerate or Boolean-unite TIN
-  facets. The signed
-  thickness remains vertical: positive extends upward from the TIN and negative
-  downward. The TIN must cover the sampled boundary points. The mesh interpolates
-  across the interior rather than following interior TIN breaklines. Boundary
-  sampling automatically targets 5 mm of elevation error (best effort at the refinement limit) and a separate 1 mm-scale XY tolerance. Each loop can add up to 4,096
-  samples beyond its original vertices. If sampled construction fails, native solid
-  extraction is retried on a temporary bounded TIN. Custom elevation retains the planar
-  extrusion workflow. When nested boundaries are detected, choose whether to create the
+  (default 0). Custom elevation uses a direct extrusion. On a TIN, the command
+  first fits a pavement grade to representative elevations (4 m boundary spacing
+  or closer, 10 mm tolerance at the samples), preserving curved outlines, holes
+  and signed vertical thickness. Markings that do not fit one grade use a sampled
+  mesh for straight outlines or terrain clipping for curved ones. The form can
+  optionally group **only the newly created solids** into one block per layer.
+  When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
   unrelated boundaries. Open or non-horizontal polylines are skipped and

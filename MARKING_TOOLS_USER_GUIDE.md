@@ -123,34 +123,23 @@ Unsupported curves are retained and reported.
 
 Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 
-1. Select the closed marking-boundary polylines.
-2. Select a finished-level TIN surface, or enable custom elevation and enter a
-   value.
-3. Enter a positive or negative thickness.
-4. Choose how to handle nested boundaries if any are found.
+1. Enter the signed vertical thickness (positive above, negative below).
+2. Select the marking-boundary polylines and choose how to handle nested boundaries if prompted.
+3. In **Marking Solid Options**, select a finished-level TIN or enter a custom elevation.
+4. To output blocks instead of loose solids, check **Group new solids into one block per layer** before clicking **OK**. The option is off by default. Existing solids, even on the same layer, are not included.
 
-If the outer boundary or a hole contains circular arcs, the solid uses the
-original curved profile. At a custom elevation it is extruded directly. On a
-TIN it clips a constant-thickness terrain solid, preserving the curved sides
-and the terrain facets across the interior. A failed curved solid is retained
-as a boundary, not replaced with a straight-sided mesh.
+A custom elevation uses a horizontal extrusion. With a TIN, the command first
+tries one sloping plane per marking. It samples the original vertices, along
+edges at roughly 4 m or closer, and at the bounding-box center if that point
+is inside the footprint. Holes are sampled too. If the plane is within 10 mm
+of every sample, the solid follows that grade without copying local pavement
+facets. This is a visual fit, not a guarantee between samples.
 
-For straight-sided boundaries on a TIN, elevations are sampled at intervals no
-larger than 2 m, then refined where midpoint elevation differs from the linear
-interpolation by more than a tolerance clamped between 1 mm and 5 mm based on
-the requested thickness. The resulting closed mesh is validated before conversion to a
-solid, and its volume is
-checked against the footprint and thickness. If mesh
-construction fails twice, a best-fit sloped planar extrusion is attempted and
-accepted only when its deviation is within three times the sampling tolerance.
-The TIN must cover the points sampled along the boundaries. The mesh interpolates
-across the interior; it does not reproduce interior TIN breaklines.
-Thickness remains vertical: a positive value extends upward from the TIN and a
-negative value extends downward.
-
-Custom elevation disables surface selection and uses a constant elevation for
-the sampled mesh. A positive thickness extends above the entered elevation; a
-negative thickness extends below it.
+For larger changes in grade, straight outlines fall back to an adaptively
+sampled boundary mesh; its interior interpolates between boundary elevations.
+Curved outlines and holes retain their native curves and use clipped terrain
+if one plane is inadequate. The command checks solid volume against footprint
+area times absolute thickness before accepting the result.
 
 For nested boundaries, choose whether to:
 

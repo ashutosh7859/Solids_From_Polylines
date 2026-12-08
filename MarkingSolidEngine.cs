@@ -9,10 +9,10 @@ namespace SolidsFromPolylines
 {
     /// <summary>
     /// Builds marking solids from prepared closed boundary polylines.
-    /// Pipeline: discretize in 2D, sample the TIN along boundaries, triangulate with
-    /// local (shortest-diagonal) ear clipping, validate the mesh, convert to a solid,
-    /// verify volume. Fallback: best-fit sloped plane extrusion.
+    /// Prefer direct extrusion at a fixed elevation or representative pavement grade.
+    /// Use terrain geometry when the marking does not fit a single plane.
     /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal static class MarkingSolidEngine
     {
         public enum NestedMode { Annular, AnnularInner, Skip }
@@ -27,11 +27,15 @@ namespace SolidsFromPolylines
         public sealed class Result
         {
             public int SolidsCreated;
+            public int BlocksCreated;
             public int Approximated;
             public int Skipped;
             public List<Failure> Failures = new List<Failure>();
         }
 
+        // Visual pavement fit, independent of paint thickness and drawing units.
+        private const double GradeToleranceMm = 10;
+        private const double GradeStepMm = 4000;
         private const double PlaneFitToleranceFactor = 3.0;
         private const double VolumeTolerance = 1e-3;
 
@@ -44,7 +48,7 @@ namespace SolidsFromPolylines
         private sealed class Loop
         {
             public ObjectId Id;
-            public Polyline Pl;
+            public Polyline Open(Transaction tr) => (Polyline)tr.GetObject(Id, OpenMode.ForRead);
             public P3[] Xy;
             public double Area;
             public double Weld;
@@ -66,30 +70,43 @@ namespace SolidsFromPolylines
         // Public entry points
         // ------------------------------------------------------------------
 
-        public static bool HasNesting(
-            Database db, IList<ObjectId> boundaryIds, double oneMm)
+        internal sealed class BoundaryPlan
         {
-            using (Transaction tr = db.TransactionManager.StartTransaction())
+            private readonly List<Loop> loops;
+            private readonly List<Failure> failures = new List<Failure>();
+
+            internal BoundaryPlan(Database db, IList<ObjectId> ids, double oneMm)
             {
-                List<Loop> loops = BuildLoops(db, tr, boundaryIds, oneMm, null);
+                using Transaction tr = db.TransactionManager.StartTransaction();
+                loops = BuildLoops(db, tr, ids, oneMm, failures);
                 AssignNesting(loops, 0.1 * oneMm);
-                return loops.Any(l => l.Parent >= 0);
+            }
+
+            internal bool HasNesting => loops.Any(loop => loop.Parent >= 0);
+
+            internal Result Create(Database db, ObjectId? surfaceId, double? elevation,
+                double thickness, NestedMode mode, double innerThickness, double oneMm, bool createBlocks)
+            {
+                return CreateSolids(db, loops, failures, surfaceId, elevation, thickness,
+                    mode, innerThickness, oneMm, createBlocks);
             }
         }
 
         /// <param name="oneMm">One millimetre expressed in drawing units.</param>
-        public static Result Create(
+        private static Result CreateSolids(
             Database db,
-            IList<ObjectId> boundaryIds,
+            List<Loop> loops, List<Failure> failures,
             ObjectId? surfaceId,
             double? customElevation,
             double thickness,
             NestedMode mode,
             double innerThickness,
-            double oneMm)
+            double oneMm, bool createBlocks)
         {
             var result = new Result();
-            var erased = new HashSet<ObjectId>();
+            result.Failures.AddRange(failures);
+            var blocks = new Dictionary<ObjectId, BlockTableRecord>();
+            var boundariesToErase = new HashSet<ObjectId>();
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -138,9 +155,6 @@ namespace SolidsFromPolylines
                     };
                 }
 
-                List<Loop> loops = BuildLoops(db, tr, boundaryIds, oneMm, result.Failures);
-                AssignNesting(loops, 0.1 * oneMm);
-
                 var owner = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                 for (int i = 0; i < loops.Count; i++)
                 {
@@ -159,40 +173,15 @@ namespace SolidsFromPolylines
 
                     List<Loop> holes = node.Children.Select(c => loops[c]).ToList();
                     double t = node.Depth % 2 == 0 ? thickness : innerThickness;
-                    Solid3d solid = null;
+                    Solid3d solid;
+                    bool approximated;
                     try
                     {
-                        bool approximated = false;
-                        solid = node.HasArcs || holes.Any(h => h.HasArcs)
-                            ? BuildCurvedSolid(db, node, holes, surfaceId, customElevation, t, oneMm)
-                            : BuildSolid(node, holes, elev, t, oneMm, out approximated);
-                        solid.SetDatabaseDefaults(db);
-                        solid.LayerId = node.Pl.LayerId;
-                        owner.AppendEntity(solid);
-                        tr.AddNewlyCreatedDBObject(solid, true);
-
-                        result.SolidsCreated++;
-                        if (approximated)
-                        {
-                            result.Approximated++;
-                        }
-
-                        Erase(node.Pl, erased);
-                        if (mode != NestedMode.AnnularInner)
-                        {
-                            foreach (Loop hole in holes)
-                            {
-                                Erase(hole.Pl, erased);
-                            }
-                        }
+                        solid = CreateMarkingSolid(db, tr, node, holes, surfaceId, customElevation,
+                            elev, t, oneMm, out approximated);
                     }
                     catch (Exception exception)
                     {
-                        if (solid != null && solid.ObjectId.IsNull)
-                        {
-                            solid.Dispose();
-                        }
-
                         result.Failures.Add(new Failure(node.Id, exception.Message));
                         foreach (Loop hole in holes)
                         {
@@ -200,30 +189,47 @@ namespace SolidsFromPolylines
                                 hole.Id,
                                 $"Its group failed at {node.Id.Handle}: {exception.Message}"));
                         }
+                        continue;
+                    }
+
+                    // Database mutations must succeed together, including optional blocking.
+                    using (solid)
+                    {
+                        solid.SetDatabaseDefaults(db);
+                        ObjectId layerId = node.Open(tr).LayerId;
+                        solid.LayerId = layerId;
+                        BlockTableRecord destination = owner;
+                        if (createBlocks && !blocks.TryGetValue(layerId, out destination))
+                        {
+                            destination = MarkingCommands.CreateLayerBlock(db, tr, owner, layerId);
+                            blocks.Add(layerId, destination);
+                        }
+                        destination.AppendEntity(solid);
+                        tr.AddNewlyCreatedDBObject(solid, true);
+                    }
+                    result.SolidsCreated++;
+                    if (approximated)
+                        result.Approximated++;
+
+                    boundariesToErase.Add(node.Id);
+                    if (mode != NestedMode.AnnularInner)
+                    {
+                        foreach (Loop hole in holes)
+                            boundariesToErase.Add(hole.Id);
                     }
                 }
 
-                result.Failures.RemoveAll(f => erased.Contains(f.Id));
+                result.BlocksCreated = blocks.Count;
+                foreach (ObjectId id in boundariesToErase)
+                {
+                    var boundary = (Polyline)tr.GetObject(id, OpenMode.ForWrite);
+                    boundary.Erase();
+                }
+                result.Failures.RemoveAll(f => boundariesToErase.Contains(f.Id));
                 tr.Commit();
             }
 
             return result;
-        }
-
-        private static void Erase(Polyline pl, HashSet<ObjectId> erased)
-        {
-            if (pl.IsErased)
-            {
-                return;
-            }
-
-            if (!pl.IsWriteEnabled)
-            {
-                pl.UpgradeOpen();
-            }
-
-            pl.Erase();
-            erased.Add(pl.ObjectId);
         }
 
         // ------------------------------------------------------------------
@@ -271,7 +277,6 @@ namespace SolidsFromPolylines
                     var loop = new Loop
                     {
                         Id = id,
-                        Pl = pl,
                         Xy = xy,
                         Area = area,
                         Weld = weld,
@@ -510,58 +515,227 @@ namespace SolidsFromPolylines
             }
         }
 
-        private static Solid3d BuildCurvedSolid(Database db, Loop outer, List<Loop> holes,
-            ObjectId? surfaceId, double? elevation, double thickness, double oneMm)
+        private static Solid3d CreateMarkingSolid(Database db, Transaction tr, Loop outer, List<Loop> holes,
+            ObjectId? surfaceId, double? elevation, Func<double, double, double> elev,
+            double thickness, double oneMm, out bool approximated)
         {
-            Point3d origin = outer.Pl.GetPoint3dAt(0);
-            using Region profile = ArcProfile(outer.Pl, origin);
-            foreach (Loop hole in holes)
+            approximated = false;
+            bool curved = outer.HasArcs || holes.Any(h => h.HasArcs);
+            Polyline outline = outer.Open(tr);
+            Point3d origin = outline.GetPoint3dAt(0);
+            // Fit in local XY so survey coordinates do not dominate the calculation.
+            bool planar = elevation.HasValue;
+            double z = elevation.GetValueOrDefault(), dx = 0, dy = 0;
+            if (!planar)
+                planar = TrySampleGrade(tr, outer, holes, elev, origin, oneMm, out z, out dx, out dy);
+
+            if (planar)
             {
-                using Region cut = ArcProfile(hole.Pl, origin);
-                profile.BooleanOperation(BooleanOperationType.BoolSubtract, cut);
+                try
+                {
+                    Solid3d solid;
+                    if (!curved && (dx != 0 || dy != 0))
+                    {
+                        var rings = new List<P3[]> { outer.Xy };
+                        foreach (Loop hole in holes)
+                            rings.Add(hole.Xy);
+                        solid = ExtrudePlanarRings(rings, thickness, origin.X, origin.Y, z, dx, dy);
+                    }
+                    else
+                    {
+                        using Region profile = CreateProfile(tr, outline, holes, origin);
+                        solid = ExtrudeGrade(profile, origin, z, dx, dy, thickness, oneMm);
+                    }
+                    approximated = !elevation.HasValue;
+                    return solid;
+                }
+                catch (Exception e) when ((e is Autodesk.AutoCAD.Runtime.Exception ||
+                    e is InvalidOperationException) && (!curved || !elevation.HasValue))
+                {
+                    // If ACIS rejects this profile/section, try the original construction path.
+                }
+            }
+            if (curved)
+            {
+                using Region profile = CreateProfile(tr, outline, holes, origin);
+                return ClipTerrain(db, outline, surfaceId.Value, profile, origin, thickness, oneMm);
             }
 
+            return BuildSolid(outer, holes, elev, thickness, oneMm, out approximated);
+        }
+
+        private static Region CreateProfile(Transaction tr, Polyline outline, List<Loop> holes,
+            Point3d origin)
+        {
+            Region profile = ArcProfile(outline, origin);
+            try
+            {
+                foreach (Loop hole in holes)
+                {
+                    using Region cut = ArcProfile(hole.Open(tr), origin);
+                    profile.BooleanOperation(BooleanOperationType.BoolSubtract, cut);
+                }
+                return profile;
+            }
+            catch
+            {
+                profile.Dispose();
+                throw;
+            }
+        }
+
+        private static bool TrySampleGrade(Transaction tr, Loop outer, List<Loop> holes,
+            Func<double, double, double> elev, Point3d origin, double oneMm,
+            out double z, out double dx, out double dy)
+        {
+            var samples = new List<P3>();
+            void Sample(double x, double y) =>
+                samples.Add(new P3(x - origin.X, y - origin.Y, elev(x, y)));
+
+            void SampleOutline(Loop loop)
+            {
+                Polyline pl = loop.Open(tr);
+                int count = pl.NumberOfVertices;
+                Point3d vertex = pl.GetPoint3dAt(0);
+                for (int i = 0; i < count; i++)
+                {
+                    Sample(vertex.X, vertex.Y);
+                    Point3d next = pl.GetPoint3dAt((i + 1) % count);
+                    double bulge = Math.Abs(pl.GetBulgeAt(i));
+                    double length = vertex.DistanceTo(next);
+                    if (bulge > 0)
+                        length *= (1 + bulge * bulge) * Math.Atan(bulge) / bulge;
+                    int divisions = Math.Max(bulge == 0 ? 1 : 4,
+                        checked((int)Math.Ceiling(length / (GradeStepMm * oneMm))));
+                    for (int j = 1; j < divisions; j++)
+                    {
+                        Point3d p = pl.GetPointAtParameter(i + j / (double)divisions);
+                        Sample(p.X, p.Y);
+                    }
+                    vertex = next;
+                }
+            }
+            SampleOutline(outer);
+            foreach (Loop hole in holes)
+                SampleOutline(hole);
+
+            // Catch a broad crown without querying the TIN inside a hole or outside a concavity.
+            var center = new P3((outer.MinX + outer.MaxX) / 2, (outer.MinY + outer.MaxY) / 2, 0);
+            if (ClassifyPoint(outer.Xy, center, outer.Weld) == 1 &&
+                !holes.Any(h => ClassifyPoint(h.Xy, center, h.Weld) >= 0))
+                Sample(center.X, center.Y);
+
+            return TryFitGrade(samples, GradeToleranceMm * oneMm, out z, out dx, out dy);
+        }
+
+        private static bool TryFitGrade(List<P3> samples, double tolerance,
+            out double z, out double dx, out double dy)
+        {
+            // Fit along/across the marking rather than world X/Y. This avoids subtracting
+            // nearly equal covariance products on long, narrow diagonal stripes.
+            P3 far = samples.MaxBy(p => p.X * p.X + p.Y * p.Y);
+            double length = Math.Sqrt(far.X * far.X + far.Y * far.Y);
+            z = dx = dy = 0;
+            if (length == 0) return false;
+            double ux = far.X / length, uy = far.Y / length;
+            double mx = samples.Average(p => p.X), my = samples.Average(p => p.Y);
+            double mz = samples.Average(p => p.Z);
+            double uu = 0, uv = 0, vv = 0, uz = 0, vz = 0;
+            foreach (P3 p in samples)
+            {
+                double u = (p.X - mx) * ux + (p.Y - my) * uy;
+                double v = (p.Y - my) * ux - (p.X - mx) * uy;
+                uu += u * u; uv += u * v; vv += v * v;
+                uz += u * (p.Z - mz); vz += v * (p.Z - mz);
+            }
+            double det = uu * vv - uv * uv;
+            if (det <= 1e-12 * uu * vv) return false;
+            double along = (uz * vv - vz * uv) / det;
+            double across = (vz * uu - uz * uv) / det;
+            dx = along * ux - across * uy;
+            dy = along * uy + across * ux;
+            z = mz - dx * mx - dy * my;
+            foreach (P3 p in samples)
+            {
+                if (Math.Abs(z + dx * p.X + dy * p.Y - p.Z) > tolerance)
+                    return false;
+            }
+            return IsFinite(z) && IsFinite(dx) && IsFinite(dy);
+        }
+
+        private static Solid3d ExtrudeGrade(Region profile, Point3d origin, double z,
+            double dx, double dy, double thickness, double oneMm)
+        {
+            Solid3d solid;
+            if (dx == 0 && dy == 0)
+            {
+                solid = ExtrudeProfile(profile, 0, thickness);
+            }
+            else
+            {
+                // Section an upright prism to preserve the exact XY arcs on a slope.
+                Extents3d box = profile.GeometricExtents;
+                double halfHeight = oneMm +
+                    Math.Abs(dx) * Math.Max(Math.Abs(box.MinPoint.X), Math.Abs(box.MaxPoint.X)) +
+                    Math.Abs(dy) * Math.Max(Math.Abs(box.MinPoint.Y), Math.Abs(box.MaxPoint.Y));
+                using Solid3d prism = ExtrudeProfile(profile, -halfHeight, 2 * halfHeight);
+                using var plane = new Plane(Point3d.Origin, new Vector3d(-dx, -dy, 1));
+                using Region cap = prism.GetSection(plane);
+                if (cap == null)
+                    throw new InvalidOperationException("The fitted plane did not section the profile.");
+                solid = ExtrudeProfile(cap, 0, thickness);
+            }
+
+            try
+            {
+                CheckVolume(solid, profile.Area * Math.Abs(thickness));
+                solid.TransformBy(Matrix3d.Displacement(new Vector3d(origin.X, origin.Y, z)));
+                return solid;
+            }
+            catch
+            {
+                solid.Dispose();
+                throw;
+            }
+        }
+
+        private static Solid3d ClipTerrain(Database db, Polyline outline, ObjectId surfaceId,
+            Region profile, Point3d origin, double thickness, double oneMm)
+        {
             double expected = profile.Area * Math.Abs(thickness);
             Solid3d result = null;
             try
             {
-                if (elevation.HasValue)
+                // Extract a slightly larger terrain patch. Clipping the TIN
+                // directly to the arc would tessellate it back into chords.
+                Extents3d box = outline.GeometricExtents;
+                double x0 = box.MinPoint.X - oneMm, x1 = box.MaxPoint.X + oneMm;
+                double y0 = box.MinPoint.Y - oneMm, y1 = box.MaxPoint.Y + oneMm;
+                using var border = new Point3dCollection(new[] {
+                    new Point3d(x0, y0, 0), new Point3d(x1, y0, 0),
+                    new Point3d(x1, y1, 0), new Point3d(x0, y1, 0)
+                });
+                using var scratch = db.TransactionManager.StartTransaction();
+                ObjectId patchId = TinSurface.Create(db, $"Marking-{Guid.NewGuid():N}");
+                var patch = (TinSurface)scratch.GetObject(patchId, OpenMode.ForWrite);
+                patch.PasteSurface(surfaceId);
+                patch.BoundariesDefinition.AddBoundaries(border, oneMm,
+                    Autodesk.Civil.SurfaceBoundaryType.Outer, true);
+                patch.Rebuild();
+                foreach (ObjectId id in patch.CreateSolidsAtDepth(thickness, "0", 256))
                 {
-                    result = ExtrudeProfile(profile, elevation.Value, thickness);
+                    var body = (Solid3d)scratch.GetObject(id, OpenMode.ForRead);
+                    Extents3d ext = body.GeometricExtents;
+                    using var local = (Solid3d)body.Clone();
+                    local.TransformBy(Matrix3d.Displacement(new Vector3d(-origin.X, -origin.Y, 0)));
+                    using Solid3d prism = ExtrudeProfile(profile, ext.MinPoint.Z - oneMm,
+                        ext.MaxPoint.Z - ext.MinPoint.Z + 2 * oneMm);
+                    if (!prism.CheckInterference(local)) continue;
+                    prism.BooleanOperation(BooleanOperationType.BoolIntersect, local);
+                    if (result == null) result = (Solid3d)prism.Clone();
+                    else result.BooleanOperation(BooleanOperationType.BoolUnite, prism);
                 }
-                else
-                {
-                    // Extract a slightly larger terrain patch. Clipping the TIN
-                    // directly to the arc would tessellate it back into chords.
-                    Extents3d box = outer.Pl.GeometricExtents;
-                    double x0 = box.MinPoint.X - oneMm, x1 = box.MaxPoint.X + oneMm;
-                    double y0 = box.MinPoint.Y - oneMm, y1 = box.MaxPoint.Y + oneMm;
-                    using var border = new Point3dCollection(new[] {
-                        new Point3d(x0, y0, 0), new Point3d(x1, y0, 0),
-                        new Point3d(x1, y1, 0), new Point3d(x0, y1, 0)
-                    });
-                    using var scratch = db.TransactionManager.StartTransaction();
-                    ObjectId patchId = TinSurface.Create(db, $"Marking-{Guid.NewGuid():N}");
-                    var patch = (TinSurface)scratch.GetObject(patchId, OpenMode.ForWrite);
-                    patch.PasteSurface(surfaceId.Value);
-                    patch.BoundariesDefinition.AddBoundaries(border, oneMm,
-                        Autodesk.Civil.SurfaceBoundaryType.Outer, true);
-                    patch.Rebuild();
-                    foreach (ObjectId id in patch.CreateSolidsAtDepth(thickness, "0", 256))
-                    {
-                        var body = (Solid3d)scratch.GetObject(id, OpenMode.ForRead);
-                        Extents3d ext = body.GeometricExtents;
-                        using var local = (Solid3d)body.Clone();
-                        local.TransformBy(Matrix3d.Displacement(new Vector3d(-origin.X, -origin.Y, 0)));
-                        using Solid3d prism = ExtrudeProfile(profile, ext.MinPoint.Z - oneMm,
-                            ext.MaxPoint.Z - ext.MinPoint.Z + 2 * oneMm);
-                        if (!prism.CheckInterference(local)) continue;
-                        prism.BooleanOperation(BooleanOperationType.BoolIntersect, local);
-                        if (result == null) result = (Solid3d)prism.Clone();
-                        else result.BooleanOperation(BooleanOperationType.BoolUnite, prism);
-                    }
-                    scratch.Abort();
-                }
+                scratch.Abort();
 
                 if (result == null)
                     throw new InvalidOperationException("The TIN does not cover the curved footprint.");
@@ -586,8 +760,8 @@ namespace SolidsFromPolylines
                 throw new InvalidOperationException("Thickness must be finite and non-zero.");
             }
 
-            double vTol = Math.Max(oneMm, Math.Min(5 * oneMm, Math.Abs(thickness) / 2));
-            double maxStep = 2000 * oneMm;
+            double vTol = GradeToleranceMm * oneMm;
+            double maxStep = GradeStepMm * oneMm;
             double weld = outer.Weld;
             foreach (Loop hole in holes)
             {
@@ -954,7 +1128,13 @@ namespace SolidsFromPolylines
                     $"Surface deviates {worst:G4} from a plane (limit {maxDeviation:G4}).");
             }
 
-            double ox = outer[0].X, oy = outer[0].Y;
+            return ExtrudePlanarRings(rings, thickness, mx, my, mz, a, b);
+        }
+
+        private static Solid3d ExtrudePlanarRings(List<P3[]> rings, double thickness,
+            double mx, double my, double mz, double a, double b)
+        {
+            double ox = rings[0][0].X, oy = rings[0][0].Y;
             Region region = null;
             try
             {
@@ -983,7 +1163,7 @@ namespace SolidsFromPolylines
                 var solid = new Solid3d();
                 try
                 {
-                    var options = new SweepOptions();
+                    using var options = new SweepOptions();
                     solid.CreateExtrudedSolid(region, new Vector3d(0, 0, thickness), options);
                     CheckVolume(solid, area * Math.Abs(thickness));
                     solid.TransformBy(Matrix3d.Displacement(new Vector3d(ox, oy, mz)));

@@ -1201,8 +1201,8 @@ namespace SolidsFromPolylines
             double innerHeight = 0;
             double oneMm =
                 1.0 / GetMillimetersPerDrawingUnit(document.Database);
-            if (MarkingSolidEngine.HasNesting(
-                    document.Database, selectedIds, oneMm))
+            var boundaries = new MarkingSolidEngine.BoundaryPlan(document.Database, selectedIds, oneMm);
+            if (boundaries.HasNesting)
             {
                 var nestedOptions = new PromptKeywordOptions(
                     "\nNested boundaries [Annular/AnnularInner/Skip] <Annular>: ")
@@ -1249,6 +1249,7 @@ namespace SolidsFromPolylines
             // after a modal form closes can destabilize the AutoCAD command loop.
             SurfaceChoice chosenSurface;
             double? customElevation;
+            bool createBlocks;
             using (var surfaceDialog = new SurfaceSelectionDialog(
                 GetSurfaces(document.Database)))
             {
@@ -1258,6 +1259,7 @@ namespace SolidsFromPolylines
                     return;
                 }
 
+                createBlocks = surfaceDialog.CreateBlocks;
                 if (surfaceDialog.UseCustomElevation)
                 {
                     chosenSurface = null;
@@ -1278,15 +1280,15 @@ namespace SolidsFromPolylines
             ObjectId? surfaceId = chosenSurface?.ObjectId;
             string elevationSource = customElevation.HasValue
                 ? $"Custom elevation: {customElevation.Value}."
-                : $"Surface: {chosenSurface!.Name}; elevations are sampled adaptively.";
+                : $"Surface: {chosenSurface!.Name}; sampled pavement grades.";
 
             try
             {
                 var mode = (MarkingSolidEngine.NestedMode)Enum.Parse(
                     typeof(MarkingSolidEngine.NestedMode), nestedMode);
-                MarkingSolidEngine.Result result = MarkingSolidEngine.Create(
-                    document.Database, selectedIds, surfaceId, customElevation,
-                    heightResult.Value, mode, innerHeight, oneMm);
+                MarkingSolidEngine.Result result = boundaries.Create(
+                    document.Database, surfaceId, customElevation,
+                    heightResult.Value, mode, innerHeight, oneMm, createBlocks);
                 foreach (MarkingSolidEngine.Failure failure in result.Failures)
                 {
                     MarkPolylineAsFailed(
@@ -1297,7 +1299,7 @@ namespace SolidsFromPolylines
 
                 editor.WriteMessage(
                     $"\nCreated {result.SolidsCreated} solid(s) " +
-                    $"({result.Approximated} via planar fit); " +
+                    $"({result.Approximated} via planar fit), {result.BlocksCreated} block(s); " +
                     $"{result.Failures.Count + boundarySelection.Failures.Count} " +
                     $"failed or skipped, {result.Skipped} nested skipped. " +
                     $"{elevationSource}");
@@ -1384,38 +1386,14 @@ namespace SolidsFromPolylines
                         return;
                     }
 
-                    string blockName =
-                        $"MARKING_LAYER_SOLIDS_{Guid.NewGuid():N}";
-                    var blockDefinition = new BlockTableRecord
-                    {
-                        Name = blockName,
-                        Origin = Point3d.Origin
-                    };
-                    blockTable.UpgradeOpen();
-                    ObjectId blockDefinitionId = blockTable.Add(blockDefinition);
-                    transaction.AddNewlyCreatedDBObject(blockDefinition, true);
-
+                    BlockTableRecord definition = CreateLayerBlock(database, transaction, modelSpace, layerId);
+                    string blockName = definition.Name;
                     foreach (ObjectId solidId in solidIds)
                     {
-                        var original = (Solid3d)transaction.GetObject(
-                            solidId, OpenMode.ForRead);
-                        var clone = (Solid3d)original.Clone();
-                        blockDefinition.AppendEntity(clone);
+                        var original = (Solid3d)transaction.GetObject(solidId, OpenMode.ForWrite);
+                        using var clone = (Solid3d)original.Clone();
+                        definition.AppendEntity(clone);
                         transaction.AddNewlyCreatedDBObject(clone, true);
-                    }
-
-                    modelSpace.UpgradeOpen();
-                    var blockReference = new BlockReference(
-                        Point3d.Origin, blockDefinitionId);
-                    blockReference.SetDatabaseDefaults(database);
-                    blockReference.LayerId = layerId;
-                    modelSpace.AppendEntity(blockReference);
-                    transaction.AddNewlyCreatedDBObject(blockReference, true);
-
-                    foreach (ObjectId solidId in solidIds)
-                    {
-                        var original = (Solid3d)transaction.GetObject(
-                            solidId, OpenMode.ForWrite);
                         original.Erase();
                     }
 
@@ -1430,6 +1408,28 @@ namespace SolidsFromPolylines
                 editor.WriteMessage(
                     $"\nCould not create the layer solids block: {exception.Message}");
             }
+        }
+
+        internal static BlockTableRecord CreateLayerBlock(Database db, Transaction tr,
+            BlockTableRecord space, ObjectId layerId)
+        {
+            var table = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForWrite);
+            var definition = new BlockTableRecord
+            {
+                Name = $"MARKING_LAYER_SOLIDS_{Guid.NewGuid():N}",
+                Origin = Point3d.Origin
+            };
+            ObjectId definitionId = table.Add(definition);
+            tr.AddNewlyCreatedDBObject(definition, true);
+
+            if (!space.IsWriteEnabled)
+                space.UpgradeOpen();
+            using var reference = new BlockReference(Point3d.Origin, definitionId);
+            reference.SetDatabaseDefaults(db);
+            reference.LayerId = layerId;
+            space.AppendEntity(reference);
+            tr.AddNewlyCreatedDBObject(reference, true);
+            return definition;
         }
 
         [CommandMethod("MARKING_BLOCK_LAYER")]
@@ -4240,13 +4240,14 @@ namespace SolidsFromPolylines
     [SupportedOSPlatform("windows")]
     internal sealed class SurfaceSelectionDialog : Forms.Form
     {
+        private readonly Forms.CheckBox createBlocksCheckBox;
         private readonly Forms.RadioButton customElevationMode;
         private readonly Forms.ListBox surfaceList;
         private readonly Forms.NumericUpDown elevationInput;
 
         public SurfaceSelectionDialog(List<SurfaceChoice> surfaces)
         {
-            Text = "Marking Solid Elevation";
+            Text = "Marking Solid Options";
             FormBorderStyle = Forms.FormBorderStyle.FixedDialog;
             StartPosition = Forms.FormStartPosition.CenterParent;
             ShowInTaskbar = false;
@@ -4289,7 +4290,7 @@ namespace SolidsFromPolylines
             var sampledMode = new Forms.RadioButton
             {
                 AutoSize = true,
-                Text = "Sampled TIN (follows the boundary elevations)",
+                Text = "Sampled TIN (fits the pavement grade)",
                 Enabled = hasSurfaces,
                 Checked = hasSurfaces
             };
@@ -4344,7 +4345,13 @@ namespace SolidsFromPolylines
             layout.Controls.Add(surfaceLabel, 0, 0);
             layout.Controls.Add(surfaceList, 0, 1);
             layout.Controls.Add(modes, 0, 2);
-            layout.Controls.Add(buttons, 0, 3);
+            createBlocksCheckBox = new Forms.CheckBox
+            {
+                AutoSize = true,
+                Text = "Group new solids into one block per layer"
+            };
+            layout.Controls.Add(createBlocksCheckBox, 0, 3);
+            layout.Controls.Add(buttons, 0, 4);
             Controls.Add(layout);
             AcceptButton = okButton;
             CancelButton = cancelButton;
@@ -4362,6 +4369,7 @@ namespace SolidsFromPolylines
         }
 
         public SurfaceChoice SelectedSurface => surfaceList.SelectedItem as SurfaceChoice;
+        public bool CreateBlocks => createBlocksCheckBox.Checked;
         public bool UseCustomElevation => customElevationMode.Checked;
         public double CustomElevation => (double)elevationInput.Value;
     }
