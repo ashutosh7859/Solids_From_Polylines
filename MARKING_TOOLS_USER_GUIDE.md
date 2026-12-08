@@ -132,13 +132,20 @@ A custom elevation uses a horizontal extrusion. With a TIN, the command first
 tries one sloping plane per marking. It samples the original vertices, along
 edges at roughly 4 m or closer, and at the bounding-box center if that point
 is inside the footprint. Holes are sampled too. If the plane is within 10 mm
-of every sample, the solid follows that grade without copying local pavement
-facets. This is a visual fit, not a guarantee between samples.
+of every sample, the command tries to use that grade without copying local
+pavement facets. For **positive thickness on a TIN**, it also checks for pavement
+above the proposed underside, including ridges between samples and high points
+inside the footprint. It raises the base by the required amount plus 1 mm
+of display clearance, without changing the marking thickness. Negative
+thickness still extends downward; a custom elevation is used as entered.
 
 For larger changes in grade, straight outlines fall back to an adaptively
-sampled boundary mesh; its interior interpolates between boundary elevations.
+sampled boundary mesh. For above-surface markings each mesh face is checked
+for clearance. If the required lift exceeds 10 mm or clearance cannot be
+verified, the command uses clipped terrain instead of accepting that mesh.
 Curved outlines and holes retain their native curves and use clipped terrain
-if one plane is inadequate. The command checks solid volume against footprint
+if one plane is inadequate. Above-surface clipped solids also receive 1 mm
+clearance. The command checks solid volume against footprint
 area times absolute thickness before accepting the result.
 
 For nested boundaries, choose whether to:

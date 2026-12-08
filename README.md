@@ -86,8 +86,10 @@ For the current end-user workflow, see
   (default 0). Custom elevation uses a direct extrusion. On a TIN, the command
   first fits a pavement grade to representative elevations (4 m boundary spacing
   or closer, 10 mm tolerance at the samples), preserving curved outlines, holes
-  and signed vertical thickness. Markings that do not fit one grade use a sampled
-  mesh for straight outlines or terrain clipping for curved ones. The form can
+  and signed vertical thickness. For positive thickness, the base is checked
+  against the TIN between samples and given 1 mm of clearance. Where a single
+  plane won't work, straight outlines can use a clearance-checked mesh; curved
+  outlines or meshes that cannot clear the surface use clipped terrain. The form can
   optionally group **only the newly created solids** into one block per layer.
   When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
