@@ -88,8 +88,9 @@ For the current end-user workflow, see
   or closer, 10 mm tolerance at the samples), preserving curved outlines, holes
   and signed vertical thickness. For positive thickness, the base is checked
   against the TIN between samples and given 1 mm of clearance. Where a single
-  plane won't work, straight outlines can use a clearance-checked mesh; curved
-  outlines or meshes that cannot clear the surface use clipped terrain. The form can
+  plane won't work for an above-surface marking, the command reuses the nearby
+  TIN triangles to build and clip one terrain solid, rather than rebuilding the
+  reference surface for each outline. The form can
   optionally group **only the newly created solids** into one block per layer.
   When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a

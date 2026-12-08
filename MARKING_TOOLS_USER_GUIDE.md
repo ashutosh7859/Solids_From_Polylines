@@ -129,24 +129,26 @@ Use `MARKING_SOLIDS` to create 3D solids from prepared closed boundaries.
 4. To output blocks instead of loose solids, check **Group new solids into one block per layer** before clicking **OK**. The option is off by default. Existing solids, even on the same layer, are not included.
 
 A custom elevation uses a horizontal extrusion. With a TIN, the command first
-tries one sloping plane per marking. It samples the original vertices, along
-edges at roughly 4 m or closer, and at the bounding-box center if that point
-is inside the footprint. Holes are sampled too. If the plane is within 10 mm
-of every sample, the command tries to use that grade without copying local
-pavement facets. For **positive thickness on a TIN**, it also checks for pavement
+tries one sloping plane per marking. For an above-surface marking it first
+tests the grade of the starting TIN triangle. If that doesn't fit, it samples
+the outline and holes at vertices and roughly 4 m intervals or closer, plus
+the bounding-box center when it lies inside the footprint. For **positive
+thickness on a TIN**, before accepting a plane it checks for pavement
 above the proposed underside, including ridges between samples and high points
 inside the footprint. It raises the base by the required amount plus 1 mm
 of display clearance, without changing the marking thickness. Negative
 thickness still extends downward; a custom elevation is used as entered.
 
-For larger changes in grade, straight outlines fall back to an adaptively
-sampled boundary mesh. For above-surface markings each mesh face is checked
-for clearance. If the required lift exceeds 10 mm or clearance cannot be
-verified, the command uses clipped terrain instead of accepting that mesh.
-Curved outlines and holes retain their native curves and use clipped terrain
-if one plane is inadequate. Above-surface clipped solids also receive 1 mm
-clearance. The command checks solid volume against footprint
-area times absolute thickness before accepting the result.
+For above-surface markings, the command follows adjacent TIN triangles in
+a narrow band along the marking. If the plane needs more than 10 mm of lift
+or the band reaches a surface edge, it reuses those triangles to make one
+local terrain solid and clips it to the original outline and holes. Curved
+edges are retained and the base still has 1 mm of clearance. The solid volume
+is checked against footprint area times absolute thickness.
+
+The command summary reports solid creation time, planar fits, local terrain clips
+and native terrain extraction attempts. Native extraction is the slower
+fallback when local terrain geometry cannot be used.
 
 For nested boundaries, choose whether to:
 

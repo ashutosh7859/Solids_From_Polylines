@@ -1286,9 +1286,11 @@ namespace SolidsFromPolylines
             {
                 var mode = (MarkingSolidEngine.NestedMode)Enum.Parse(
                     typeof(MarkingSolidEngine.NestedMode), nestedMode);
+                var creationTime = System.Diagnostics.Stopwatch.StartNew();
                 MarkingSolidEngine.Result result = boundaries.Create(
                     document.Database, surfaceId, customElevation,
                     heightResult.Value, mode, innerHeight, oneMm, createBlocks);
+                creationTime.Stop();
                 foreach (MarkingSolidEngine.Failure failure in result.Failures)
                 {
                     MarkPolylineAsFailed(
@@ -1299,7 +1301,9 @@ namespace SolidsFromPolylines
 
                 editor.WriteMessage(
                     $"\nCreated {result.SolidsCreated} solid(s) " +
-                    $"({result.Approximated} via planar fit), {result.BlocksCreated} block(s); " +
+                    $"in {creationTime.Elapsed.TotalSeconds:F2} s " +
+                    $"({result.Approximated} planar fits, {result.LocalClips} local terrain clips, " +
+                    $"{result.TerrainRebuilds} native terrain extraction attempts), {result.BlocksCreated} block(s); " +
                     $"{result.Failures.Count + boundarySelection.Failures.Count} " +
                     $"failed or skipped, {result.Skipped} nested skipped. " +
                     $"{elevationSource}");

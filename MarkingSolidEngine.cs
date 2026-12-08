@@ -13,7 +13,7 @@ namespace SolidsFromPolylines
     /// Use terrain geometry when the marking does not fit a single plane.
     /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    internal static class MarkingSolidEngine
+    internal static partial class MarkingSolidEngine
     {
         public enum NestedMode { Annular, AnnularInner, Skip }
 
@@ -29,6 +29,8 @@ namespace SolidsFromPolylines
             public int SolidsCreated;
             public int BlocksCreated;
             public int Approximated;
+            public int LocalClips;
+            public int TerrainRebuilds;
             public int Skipped;
             public List<Failure> Failures = new List<Failure>();
         }
@@ -184,7 +186,7 @@ namespace SolidsFromPolylines
                     try
                     {
                         solid = CreateMarkingSolid(db, tr, node, holes, surface, customElevation,
-                            elev, t, oneMm, out approximated);
+                            elev, t, oneMm, result, out approximated);
                     }
                     catch (Exception exception)
                     {
@@ -540,7 +542,7 @@ namespace SolidsFromPolylines
 
         private static Solid3d CreateMarkingSolid(Database db, Transaction tr, Loop outer, List<Loop> holes,
             TinSurface surface, double? elevation, Func<double, double, double> elev,
-            double thickness, double oneMm, out bool approximated)
+            double thickness, double oneMm, Result result, out bool approximated)
         {
             approximated = false;
             bool curved = outer.HasArcs || holes.Any(h => h.HasArcs);
@@ -549,44 +551,22 @@ namespace SolidsFromPolylines
             // Fit in local XY so survey coordinates do not dominate the calculation.
             bool planar = elevation.HasValue;
             double z = elevation.GetValueOrDefault(), dx = 0, dy = 0;
-            if (!planar)
-                planar = TrySampleGrade(tr, outer, holes, elev, origin, oneMm, out z, out dx, out dy);
-
-            TinSurface clearanceSurface = thickness > 0 ? surface : null;
-            P3[] tightBorder = null;
-            P3[] FootprintCover()
+            LocalTerrainPatch patch = null;
+            if (surface != null && thickness > 0)
             {
-                double weld = 0;
-                return tightBorder ??= Discretize(outline, oneMm, ref weld, Math.Sign(SignedArea(outer.Xy)));
+                patch = LocalTerrainPatch.TryRead(surface, outer.Xy, origin, oneMm);
+                planar = patch != null && patch.TrySeedGrade(oneMm, out z, out dx, out dy);
+            }
+            if (!planar)
+            {
+                planar = TrySampleGrade(tr, outer, holes, elev, origin, oneMm, out z, out dx, out dy);
+                if (thickness > 0)
+                    planar = planar && patch != null && patch.TryLift(ref z, dx, dy, oneMm);
             }
             if (planar)
             {
                 try
                 {
-                    if (clearanceSurface != null)
-                    {
-                        // A chord can cut inside an arc, so enclose curved outlines in their
-                        // true extents. Including holes is conservative, never an under-lift.
-                        P3[] border = outer.Xy;
-                        if (outer.HasArcs || (dx == 0 && dy == 0 && border.Length != outline.NumberOfVertices))
-                        {
-                            Extents3d box = outline.GeometricExtents;
-                            double x0 = box.MinPoint.X, x1 = box.MaxPoint.X;
-                            double y0 = box.MinPoint.Y, y1 = box.MaxPoint.Y;
-                            border = new[] { new P3(x0, y0, 0), new P3(x1, y0, 0),
-                                new P3(x1, y1, 0), new P3(x0, y1, 0) };
-                        }
-                        var anchor = new P3(origin.X, origin.Y, z);
-                        try
-                        {
-                            z += RequiredLift(clearanceSurface, border, anchor, dx, dy, oneMm);
-                        }
-                        catch (ClearanceException) when (border != outer.Xy)
-                        {
-                            // A curved road can be entirely on the TIN while its box corners are not.
-                            z += RequiredLift(clearanceSurface, FootprintCover(), anchor, dx, dy, oneMm);
-                        }
-                    }
                     Solid3d solid;
                     if (!curved && (dx != 0 || dy != 0))
                     {
@@ -609,19 +589,26 @@ namespace SolidsFromPolylines
                     // If ACIS rejects this profile/section, try the original construction path.
                 }
             }
-            if (!curved)
+            if (!curved && (surface == null || thickness < 0))
+                return BuildSolid(outer, holes, elev, thickness, oneMm, out approximated);
+
+            using Region terrainProfile = CreateProfile(tr, outline, holes, origin);
+            if (thickness < 0)
+                patch = LocalTerrainPatch.TryRead(surface, outer.Xy, origin, oneMm);
+            if (patch != null)
             {
                 try
                 {
-                    return BuildSolid(outer, holes, elev, thickness, oneMm, clearanceSurface, out approximated);
+                    Solid3d local = patch.Clip(terrainProfile, thickness, oneMm);
+                    result.LocalClips++;
+                    return local;
                 }
-                catch (ClearanceException)
+                catch (Exception e) when (e is Autodesk.AutoCAD.Runtime.Exception || e is InvalidOperationException)
                 {
-                    // Do not substitute an unchecked plane when the mesh cannot clear the TIN.
+                    // Retain native extraction for terrain that ACIS cannot convert as a local mesh.
                 }
             }
-
-            using Region terrainProfile = CreateProfile(tr, outline, holes, origin);
+            result.TerrainRebuilds++;
             try
             {
                 return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm, null);
@@ -629,76 +616,15 @@ namespace SolidsFromPolylines
             catch (Exception e) when (IsTerrainRangeError(e))
             {
                 // The padded extraction box can also extend off a narrow corridor.
-                return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm, FootprintCover());
+                result.TerrainRebuilds++;
+                double weld = 0;
+                P3[] cover = Discretize(outline, oneMm, ref weld, Math.Sign(SignedArea(outer.Xy)));
+                return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm, cover);
             }
         }
 
         private static bool IsTerrainRangeError(Exception error) =>
             error is Autodesk.Civil.PointNotOnEntityException || error is Autodesk.Civil.SurfaceException;
-
-        private sealed class ClearanceException : InvalidOperationException
-        {
-            public ClearanceException(string message) : base(message) { }
-            public ClearanceException(string message, Exception inner) : base(message, inner) { }
-        }
-
-        private static double RequiredLift(TinSurface surface, P3[] border, P3 anchor,
-            double dx, double dy, double oneMm)
-        {
-            // On each clipped TIN facet the elevation difference is linear. Its maximum
-            // occurs at a polygon corner, a TIN edge crossing, or an enclosed TIN vertex.
-            double rise = 0;
-            void Check(Point3d p)
-            {
-                double delta = (p.Z - anchor.Z) - dx * (p.X - anchor.X) - dy * (p.Y - anchor.Y);
-                if (!IsFinite(delta) || delta > GradeToleranceMm * oneMm)
-                    throw new ClearanceException("The pavement requires a closer terrain fit.");
-                rise = Math.Max(rise, delta);
-            }
-
-            using var points = new Point3dCollection();
-            try
-            {
-                // Short dashes often lie wholly on a single facet. A triangle is convex:
-                // in that case corner checks suffice and no spatial query for vertices is needed.
-                var facet = surface.FindTriangleAtXY(border[0].X, border[0].Y);
-                Point3d a = facet.Vertex1.Location, b = facet.Vertex2.Location, c = facet.Vertex3.Location;
-                bool singleFacet = true;
-                foreach (P3 corner in border)
-                {
-                    points.Add(new Point3d(corner.X, corner.Y, 0));
-                    Check(new Point3d(corner.X, corner.Y, surface.FindElevationAtXY(corner.X, corner.Y)));
-                    singleFacet &= InsideTriangle(a, b, c, corner);
-                }
-                if (singleFacet)
-                    return rise + oneMm;
-                for (int i = 0; i < points.Count; i++)
-                {
-                    using var edge = new LineSegment3d(points[i], points[(i + 1) % points.Count]);
-                    using var crossings = surface.FindPointsAlongLine(edge);
-                    if (crossings == null || crossings.Count == 0)
-                        throw new ClearanceException("No terrain profile was returned for an edge.");
-                    foreach (Point3d p in crossings)
-                        Check(p);
-                }
-                foreach (var vertex in surface.GetVerticesInsideBorder(points))
-                    Check(vertex.Location);
-            }
-            catch (Exception e) when (IsTerrainRangeError(e) ||
-                e is Autodesk.AutoCAD.Runtime.Exception || e is ArgumentException)
-            {
-                throw new ClearanceException("Could not verify pavement clearance.", e);
-            }
-            return rise + oneMm;
-        }
-
-        private static bool InsideTriangle(Point3d a, Point3d b, Point3d c, P3 p)
-        {
-            double Side(Point3d u, Point3d v) =>
-                (v.X - u.X) * (p.Y - u.Y) - (v.Y - u.Y) * (p.X - u.X);
-            double ab = Side(a, b), bc = Side(b, c), ca = Side(c, a);
-            return (ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0);
-        }
 
         private static Region CreateProfile(Transaction tr, Polyline outline, List<Loop> holes,
             Point3d origin)
@@ -896,7 +822,7 @@ namespace SolidsFromPolylines
 
         private static Solid3d BuildSolid(
             Loop outer, List<Loop> holes, Func<double, double, double> elev,
-            double thickness, double oneMm, TinSurface clearanceSurface, out bool approximated)
+            double thickness, double oneMm, out bool approximated)
         {
             approximated = false;
             if (!IsFinite(thickness) || Math.Abs(thickness) <= 1e-9)
@@ -919,9 +845,8 @@ namespace SolidsFromPolylines
                 {
                     List<P3[]> rings = SampleGroup(
                         outer, holes, elev, vTol * relax, maxStep * Math.Sqrt(relax), weld);
-                    return MeshSolid(rings, thickness, weld, clearanceSurface, oneMm);
+                    return MeshSolid(rings, thickness, weld);
                 }
-                catch (ClearanceException) { throw; }
                 catch (SurfaceLookupException)
                 {
                     throw;
@@ -932,8 +857,6 @@ namespace SolidsFromPolylines
                 }
             }
 
-            if (clearanceSurface != null)
-                throw new ClearanceException($"No verified mesh available: {meshError}");
             try
             {
                 List<P3[]> rings = SampleGroup(
@@ -1084,8 +1007,7 @@ namespace SolidsFromPolylines
         // Primary path: validated closed mesh -> solid
         // ------------------------------------------------------------------
 
-        private static Solid3d MeshSolid(List<P3[]> rings, double thickness, double weld,
-            TinSurface clearanceSurface, double oneMm)
+        private static Solid3d MeshSolid(List<P3[]> rings, double thickness, double weld)
         {
             double eps = weld * weld;
             P3[] outer = rings[0];
@@ -1112,26 +1034,6 @@ namespace SolidsFromPolylines
                 ringIds.Skip(1).Select(a => a.ToList()).ToList(), eps);
             List<int[]> tris = Triangulate(p, polygon, eps);
 
-            if (clearanceSurface != null)
-            {
-                var lifts = new double[n];
-                foreach (int[] t in tris)
-                {
-                    P3 a = p[t[0]], b = p[t[1]], c = p[t[2]];
-                    double det = Cross2(a, b, c);
-                    double dx = ((b.Z - a.Z) * (c.Y - a.Y) - (c.Z - a.Z) * (b.Y - a.Y)) / det;
-                    double dy = ((b.X - a.X) * (c.Z - a.Z) - (c.X - a.X) * (b.Z - a.Z)) / det;
-                    P3 World(P3 v) => new P3(v.X + ox, v.Y + oy, v.Z + oz);
-                    var border = new[] { World(a), World(b), World(c) };
-                    double lift = RequiredLift(clearanceSurface, border, border[0], dx, dy, oneMm);
-                    foreach (int i in t)
-                        lifts[i] = Math.Max(lifts[i], lift);
-                }
-                // Shared vertices receive the largest adjacent lift; both caps use the same Z shift.
-                for (int i = 0; i < n; i++)
-                    p[i].Z += lifts[i];
-            }
-
             double capArea = 0;
             var faces = new List<int[]>();
             foreach (int[] t in tris)
@@ -1150,8 +1052,14 @@ namespace SolidsFromPolylines
                 }
             }
 
+            return ConvertClosedMesh(p, faces, capArea, thickness, new Vector3d(ox, oy, oz));
+        }
+
+        private static Solid3d ConvertClosedMesh(P3[] p, List<int[]> faces, double capArea,
+            double thickness, Vector3d displacement)
+        {
             double lo = Math.Min(0, thickness), hi = Math.Max(0, thickness);
-            var vertices = new Point3dCollection();
+            using var vertices = new Point3dCollection();
             foreach (P3 v in p)
             {
                 vertices.Add(new Point3d(v.X, v.Y, v.Z + lo));
@@ -1162,7 +1070,7 @@ namespace SolidsFromPolylines
                 vertices.Add(new Point3d(v.X, v.Y, v.Z + hi));
             }
 
-            CheckClosed(faces, 2 * n);
+            CheckClosed(faces, 2 * p.Length);
             Point3d[] vertexArray = vertices.Cast<Point3d>().ToArray();
             if (SignedVolume(vertexArray, faces) < 0)
             {
@@ -1196,7 +1104,7 @@ namespace SolidsFromPolylines
                 try
                 {
                     CheckVolume(solid, capArea * Math.Abs(thickness));
-                    solid.TransformBy(Matrix3d.Displacement(new Vector3d(ox, oy, oz)));
+                    solid.TransformBy(Matrix3d.Displacement(displacement));
                     return solid;
                 }
                 catch
