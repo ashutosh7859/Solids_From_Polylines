@@ -175,7 +175,7 @@ Use `MARKING_BLOCK` to consolidate solids on a layer into a block.
 3. The solids are replaced in place with one block reference.
 
 The origin is used as the block base point. Created block names start with
-`Marking_Layer_Solids`. If one layer contains more than one line-marking type,
+`MARKING_LAYER_SOLIDS_`. If one layer contains more than one line-marking type,
 consider preparing and consolidating those types in separate operations.
 
 ## MARKING_BLOCK_LAYER

@@ -84,14 +84,14 @@ For the current end-user workflow, see
 - `MARKING_SOLIDS` opens a Windows Forms picker for a finished-level TIN surface,
   selecting the first TIN by default, or lets you enable a custom elevation
   (default 0). Custom elevation uses a direct extrusion. On a TIN, the command
-  first fits a pavement grade to representative elevations (4 m boundary spacing
-  or closer, 10 mm tolerance at the samples), preserving curved outlines, holes
-  and signed vertical thickness. For positive thickness, the base is checked
-  against the TIN between samples and given 1 mm of clearance. Where a single
-  plane won't work for an above-surface marking, the command reuses the nearby
-  TIN triangles to build and clip one terrain solid, rather than rebuilding the
-  reference surface for each outline. The form can
-  optionally group **only the newly created solids** into one block per layer.
+  first tries the nearby TIN grade, then samples the marking at roughly 4 m
+  intervals when needed. Positive-thickness markings are lifted to maintain
+  1 mm of clearance above the pavement. If one grade does not fit, nearby TIN
+  triangles are reused to build and clip a local terrain solid; native bounded
+  TIN extraction is retained as a last-resort fallback. Curved outlines, holes,
+  signed vertical thickness, and the visual 10 mm fit tolerance are preserved.
+  The form can optionally group **only the newly created solids** into one block
+  per layer.
   When nested boundaries are detected, choose whether to create the
   existing annular solid (the Enter/default choice), create that solid plus a
   separately thickened inner solid, or skip nested groups while processing
@@ -132,3 +132,16 @@ retained instead of producing a filled boundary.
 Codespaces runs Linux and cannot load the plug-in into Civil 3D. Load it into a
 Civil 3D release whose managed host supports .NET 8 and validate runtime
 behavior there.
+
+## Development checks
+
+Build both supported outputs from the project directory:
+
+```powershell
+dotnet build -c Release
+dotnet build -c Release -p:EnableRibbon=false
+```
+
+The source repository excludes `bin/`, `obj/`, and Visual Studio user-state
+files. The no-ribbon DLL is written under `bin/Release/NoRibbon/`; the ribbon
+deployment is the `.bundle` directory under `bin/Release/`.
