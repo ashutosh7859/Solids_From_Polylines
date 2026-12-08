@@ -140,10 +140,15 @@ namespace SolidsFromPolylines
                         {
                             z = surface.FindElevationAtXY(x, y);
                         }
+                        catch (Autodesk.Civil.PointNotOnEntityException e)
+                        {
+                            throw new SurfaceLookupException(
+                                $"Marking sample outside the TIN at X={x:F3}, Y={y:F3}.", e);
+                        }
                         catch (Exception e)
                         {
                             throw new SurfaceLookupException(
-                                $"Boundary lies outside the TIN near X={x:F3}, Y={y:F3}.", e);
+                                $"Could not sample the TIN at X={x:F3}, Y={y:F3}: {e.Message}", e);
                         }
 
                         if (!IsFinite(z))
@@ -298,7 +303,8 @@ namespace SolidsFromPolylines
             return loops;
         }
 
-        private static P3[] Discretize(Polyline pl, double chordTol, ref double weld)
+        private static P3[] Discretize(Polyline pl, double chordTol, ref double weld,
+            int enclosingOrientation = 0)
         {
             int n = pl.NumberOfVertices;
             var pts = new List<P3>(n * 2);
@@ -308,7 +314,7 @@ namespace SolidsFromPolylines
                 Point3d b = pl.GetPoint3dAt((s + 1) % n);
                 pts.Add(new P3(a.X, a.Y, 0));
                 double bulge = pl.GetBulgeAt(s);
-                if (Math.Abs(bulge) <= 1e-12)
+                if (bulge == 0 || (enclosingOrientation == 0 && Math.Abs(bulge) <= 1e-12))
                 {
                     continue;
                 }
@@ -335,13 +341,29 @@ namespace SolidsFromPolylines
                     throw new InvalidOperationException("An arc needs too many segments.");
                 }
 
-                for (int j = 1; j < k; j++)
+                // For an enclosing border use tangent pairs on outward arcs; chords
+                // already enclose inward arcs. Use WCS winding, including a -Z normal.
+                bool tangentCover = enclosingOrientation != 0 &&
+                    Math.Sign(bulge * pl.Normal.Z) == enclosingOrientation;
+                Point3d previous = a;
+                double tangent = tangentCover ? Math.Tan(sweep / (2 * k)) * enclosingOrientation / 2 : 0;
+                for (int j = 1; j <= k; j++)
                 {
-                    Point3d m = pl.GetPointAtParameter(s + j / (double)k);
-                    pts.Add(new P3(m.X, m.Y, 0));
+                    Point3d next = j == k ? b : pl.GetPointAtParameter(s + j / (double)k);
+                    if (tangentCover)
+                    {
+                        double dx = next.X - previous.X, dy = next.Y - previous.Y;
+                        pts.Add(new P3(previous.X + dx / 2 + dy * tangent,
+                            previous.Y + dy / 2 - dx * tangent, 0));
+                    }
+                    if (j < k)
+                        pts.Add(new P3(next.X, next.Y, 0));
+                    previous = next;
                 }
             }
 
+            if (enclosingOrientation != 0)
+                return Dedupe(pts, 0); // Welding a short tangent away can shrink the cover.
             P3[] ring = Dedupe(pts, weld);
             if (ring.Length >= 3 || pts.Count < 3)
             {
@@ -531,6 +553,12 @@ namespace SolidsFromPolylines
                 planar = TrySampleGrade(tr, outer, holes, elev, origin, oneMm, out z, out dx, out dy);
 
             TinSurface clearanceSurface = thickness > 0 ? surface : null;
+            P3[] tightBorder = null;
+            P3[] FootprintCover()
+            {
+                double weld = 0;
+                return tightBorder ??= Discretize(outline, oneMm, ref weld, Math.Sign(SignedArea(outer.Xy)));
+            }
             if (planar)
             {
                 try
@@ -548,8 +576,16 @@ namespace SolidsFromPolylines
                             border = new[] { new P3(x0, y0, 0), new P3(x1, y0, 0),
                                 new P3(x1, y1, 0), new P3(x0, y1, 0) };
                         }
-                        z += RequiredLift(clearanceSurface, border, new P3(origin.X, origin.Y, z),
-                            dx, dy, oneMm);
+                        var anchor = new P3(origin.X, origin.Y, z);
+                        try
+                        {
+                            z += RequiredLift(clearanceSurface, border, anchor, dx, dy, oneMm);
+                        }
+                        catch (ClearanceException) when (border != outer.Xy)
+                        {
+                            // A curved road can be entirely on the TIN while its box corners are not.
+                            z += RequiredLift(clearanceSurface, FootprintCover(), anchor, dx, dy, oneMm);
+                        }
                     }
                     Solid3d solid;
                     if (!curved && (dx != 0 || dy != 0))
@@ -586,8 +622,19 @@ namespace SolidsFromPolylines
             }
 
             using Region terrainProfile = CreateProfile(tr, outline, holes, origin);
-            return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm);
+            try
+            {
+                return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm, null);
+            }
+            catch (Exception e) when (IsTerrainRangeError(e))
+            {
+                // The padded extraction box can also extend off a narrow corridor.
+                return ClipTerrain(db, outline, surface.ObjectId, terrainProfile, origin, thickness, oneMm, FootprintCover());
+            }
         }
+
+        private static bool IsTerrainRangeError(Exception error) =>
+            error is Autodesk.Civil.PointNotOnEntityException || error is Autodesk.Civil.SurfaceException;
 
         private sealed class ClearanceException : InvalidOperationException
         {
@@ -637,7 +684,7 @@ namespace SolidsFromPolylines
                 foreach (var vertex in surface.GetVerticesInsideBorder(points))
                     Check(vertex.Location);
             }
-            catch (Exception e) when (e is Autodesk.Civil.SurfaceException ||
+            catch (Exception e) when (IsTerrainRangeError(e) ||
                 e is Autodesk.AutoCAD.Runtime.Exception || e is ArgumentException)
             {
                 throw new ClearanceException("Could not verify pavement clearance.", e);
@@ -789,18 +836,20 @@ namespace SolidsFromPolylines
         }
 
         private static Solid3d ClipTerrain(Database db, Polyline outline, ObjectId surfaceId,
-            Region profile, Point3d origin, double thickness, double oneMm)
+            Region profile, Point3d origin, double thickness, double oneMm, P3[] tightBorder)
         {
             double expected = profile.Area * Math.Abs(thickness);
             Solid3d result = null;
             try
             {
-                // Extract a slightly larger terrain patch. Clipping the TIN
-                // directly to the arc would tessellate it back into chords.
+                // Both borders enclose the original arcs. The final Boolean uses the
+                // native profile, not the polygon used for extracting the terrain.
                 Extents3d box = outline.GeometricExtents;
                 double x0 = box.MinPoint.X - oneMm, x1 = box.MaxPoint.X + oneMm;
                 double y0 = box.MinPoint.Y - oneMm, y1 = box.MaxPoint.Y + oneMm;
-                using var border = new Point3dCollection(new[] {
+                using var border = new Point3dCollection(tightBorder != null
+                    ? tightBorder.Select(p => new Point3d(p.X, p.Y, 0)).ToArray()
+                    : new[] {
                     new Point3d(x0, y0, 0), new Point3d(x1, y0, 0),
                     new Point3d(x1, y1, 0), new Point3d(x0, y1, 0)
                 });
@@ -827,10 +876,16 @@ namespace SolidsFromPolylines
                 scratch.Abort();
 
                 if (result == null)
-                    throw new InvalidOperationException("The TIN does not cover the curved footprint.");
+                    throw new InvalidOperationException("No terrain solid intersects the marking footprint.");
                 CheckVolume(result, expected);
                 result.TransformBy(Matrix3d.Displacement(new Vector3d(origin.X, origin.Y, thickness > 0 ? oneMm : 0)));
                 return result;
+            }
+            catch (Exception e) when (tightBorder != null && IsTerrainRangeError(e))
+            {
+                result?.Dispose();
+                throw new InvalidOperationException(
+                    $"Terrain extraction could not verify the marking footprint on the selected TIN: {e.Message}", e);
             }
             catch
             {
